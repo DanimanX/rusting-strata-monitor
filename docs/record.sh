@@ -25,6 +25,11 @@ FPS="${FPS:-2}"
 URL="${STRATA_URL:-http://127.0.0.1:8080}"
 SPARKPOINTS="${STRATA_SPARK:-48}"
 
+# Modelo en uso, para el cartel superior del GIF (sale del propio log/JSON).
+MODEL="$("$SCRIPT_DIR/bin/strata-monitor" --json --url "$URL" 2>/dev/null |
+  sed -n 's/.*"model":"\([^"]*\)".*/\1/p')"
+MODEL="${MODEL:-unknown}"
+
 WORK="${KEEP_WORK:-$(mktemp -d)}"
 mkdir -p "$WORK"
 if [ -z "${KEEP_WORK:-}" ]; then trap 'rm -rf "$WORK"' EXIT; fi
@@ -87,7 +92,7 @@ for f in "$WORK"/frame_*.txt; do
   png="${f%.txt}.png"
   ffmpeg -hide_banner -loglevel error -y \
     -f lavfi -i "color=c=0x1e1e2e:s=${W}x${H}:d=1" \
-    -vf "drawtext=fontfile=${FONT}:text='rustingstrata monitor  ·  live panel against a running server':expansion=none:fontcolor=0x88c0d0:fontsize=16:x=24:y=14,drawtext=fontfile=${FONT}:textfile='${f}':expansion=none:fontcolor=0xd8dee9:fontsize=${SIZE}:line_spacing=4:x=24:y=48" \
+    -vf "drawtext=fontfile=${FONT}:text='rustingstrata monitor  ·  live panel against a running server  ·  model ${MODEL}':expansion=none:fontcolor=0x88c0d0:fontsize=16:x=24:y=14,drawtext=fontfile=${FONT}:textfile='${f}':expansion=none:fontcolor=0xd8dee9:fontsize=${SIZE}:line_spacing=4:x=24:y=48" \
     -frames:v 1 -update 1 "$png"
   IMG+=("$png")
 done

@@ -6,8 +6,9 @@ GGUF models).
 
 ![strata-monitor live panel](docs/demo.gif)
 
-*The GIF above is a real capture: 24 seconds of the panel polling a live server
-while it was serving inference requests. Nothing in it is simulated.*
+*The GIF above is a real capture: 20 seconds of the panel polling a live server
+while it was serving inference requests (`qwen3.6-35b-a3b`, Vulkan). Nothing in
+it is simulated.*
 
 ## What it shows
 
@@ -127,7 +128,8 @@ Feed a status bar (waybar custom module):
 ## Recording the demo GIF
 
 `docs/record.sh` regenerates `docs/demo.gif` by capturing the panel for real
-against a running server. No X server needed: text is rendered to PNG with
+against a running server (`--panel --lang en`; the caption names the model read
+from `strata-monitor --json`). No X server needed: text is rendered to PNG with
 ffmpeg's `drawtext` and assembled into a GIF.
 
 ```bash

@@ -70,7 +70,7 @@ if [ "${LANG_UI%%-*}" = "en" ]; then
   L_STATE="state"; L_STATE_W="status"; L_SPEED="speed"; L_CPU_EXP="experts"
   L_EXP_ON="%s%% on CPU"; L_REQ="requests"; L_NORESP="NO RESPONSE"
   L_DOWN="is not answering /health"; L_RUNNING="is it running?"
-  L_QUIT="Ctrl-C to quit"; L_REFRESH="refresh"; L_MODEL="model"
+  L_QUIT="Ctrl-C to quit"; L_REFRESH="refresh"; L_MODEL="model"; L_THREADS="threads"
   L_MENU_T="strata-monitor — what do you want to see?"
   L_MENU1="1) live panel (state, model, VRAM, RAM, process, speed)"
   L_MENU2="2) log in real time (tail -f with severity colours and filters)"
@@ -87,7 +87,7 @@ else
   L_STATE="estado"; L_STATE_W="status"; L_SPEED="velocidad"; L_CPU_EXP="expertos"
   L_EXP_ON="%s%% en CPU"; L_REQ="peticiones"; L_NORESP="SIN RESPUESTA"
   L_DOWN="no contesta /health"; L_RUNNING="¿está corriendo?"
-  L_QUIT="Ctrl-C para salir"; L_REFRESH="refresco"; L_MODEL="modelo"
+  L_QUIT="Ctrl-C para salir"; L_REFRESH="refresco"; L_MODEL="modelo"; L_THREADS="hilos"
   L_MENU_T="strata-monitor — ¿qué quieres ver?"
   L_MENU1="1) panel en vivo (estado, modelo, VRAM, RAM, proceso, velocidad)"
   L_MENU2="2) log en tiempo real (tail -f con colores por gravedad y filtros)"
@@ -449,7 +449,7 @@ panel_body() {
     "${M_SLOTS:-${H_SLOTS:-?}}" "${M_BUSY:-0}" "${M_WAIT:-${H_WAITING:-0}}"
   printf '  %s%s%s   %s\n' "$B" "$L_MODEL" "$D" "${MODEL:--}"
   printf '  %suptime%s   %s%s\n' "$B" "$D" "$(fmt_uptime "${M_UP_S:-0}")" \
-    "${PROC_CPU:+   CPU ${PROC_CPU}%  hilos ${PROC_THREADS}}"
+    "${PROC_CPU:+   CPU ${PROC_CPU}%  ${L_THREADS} ${PROC_THREADS}}"
   printf '\n  %sVRAM%s     %s  %s\n' "$B" "$D" "$(bar "$vram_pct" 100 24)" \
     "$(fmt_mem "${M_VU:-0}" "${M_VT:-0}")"
   # RAM del sistema y reparto real del proceso (propias vs. mmap del modelo).
