@@ -8,9 +8,10 @@
 #   /proc               -> RAM del sistema y del proceso rustingstrata
 #
 # Uso:
-#   strata-monitor                 # menú: 1 = panel (refresco 2 s), 2 = log en vivo
-#   strata-monitor --panel         # panel en vivo, sin menú (como antes)
-#   strata-monitor --tail          # cola del log filtrada, sin seguimiento (para pipes)
+#   strata-monitor                 # la app: 1 = panel (2 s), 2 = log en vivo, q sale
+#   strata-monitor --view log      # arranca el TUI en la vista de log
+#   strata-monitor --panel         # TUI sin menú, en la vista de panel
+#   strata-monitor --tail          # cola del log, sin seguimiento (para pipes)
 #   strata-monitor --once          # una sola captura y sale (para cron/scripts)
 #   strata-monitor --json          # una sola captura en JSON (jq-friendly)
 #   strata-monitor --interval 5    # refresco del panel en segundos
@@ -23,7 +24,8 @@
 #   strata-monitor --lang en       # etiquetas en inglés (es por defecto)
 #
 # Entorno: STRATA_URL, STRATA_INTERVAL, STRATA_LOG, STRATA_SPARK (puntos del gráfico),
-#          STRATA_TAIL_LINES (historial del log, def. 20), STRATA_PROC, STRATA_LANG (es|en)
+#          STRATA_TAIL_LINES (historial del log, def. 20), STRATA_VIEW (panel|log),
+#          STRATA_PROC (proceso a medir), STRATA_LANG (es|en)
 #
 # Salida: 0 si el servidor está sano; 1 si no responde o no está sano.
 # Estados: ok | loading | degraded | unreachable
@@ -37,15 +39,16 @@ LOG_FILE="${STRATA_LOG:-$HOME/.local/state/rustingstrata/serve.log}"
 SPARK="${STRATA_SPARK:-40}"
 PROC_NAME="${STRATA_PROC:-rustingstrata}"
 CURL_TIMEOUT=5
-COLOR=auto
+COLOR=""
 LANG_UI="${STRATA_LANG:-es}"    # es | en
+START_VIEW="${STRATA_VIEW:-panel}"   # vista inicial del TUI: panel | log
 
 MODE=""          # vacío = menú si hay terminal
 FILTERS=()       # filtros de la vista de log (-E extended regex)
 FILTER_ERR=0     # --filter-err: parte del preset de errores
 while [ $# -gt 0 ]; do
   case "$1" in
-    --panel)    MODE=live ;;
+    --panel)    MODE=live; START_VIEW=panel ;;
     --tail)     MODE=tail ;;
     --once)     MODE=once ;;
     --json)     MODE=json ;;
@@ -55,10 +58,12 @@ while [ $# -gt 0 ]; do
     --filter)   [ $# -ge 2 ] || { echo "falta valor para --filter" >&2; exit 2; }
                 [ -n "$2" ] && FILTERS+=("$2"); shift ;;   # vacío = sin filtro
     --filter-err) FILTER_ERR=1 ;;                         # preset de errores
+    --view)     [ $# -ge 2 ] || { echo "falta valor para --view" >&2; exit 2; }
+                START_VIEW="$2"; MODE=live; shift ;;          # panel | log
     --proc)     PROC_NAME="${2:?falta valor para --proc}"; shift ;;
     --no-color) COLOR=never ;;
     --lang)     LANG_UI="${2:?falta valor para --lang}"; shift ;;
-    -h|--help)  sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)  sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "strata-monitor: opción desconocida: $1 (usa --help)" >&2; exit 2 ;;
   esac
   shift
@@ -82,6 +87,18 @@ if [ "${LANG_UI%%-*}" = "en" ]; then
   L_TAIL_NOFOLLOW="not following (not a terminal): showing what is there now"
   L_TAIL_HINT_STATIC="follow/filters"; L_TAIL_ASK="regex (empty = drop the custom one)"
   L_TAIL_KEYS="keys: e err · E err! · r requests · d decode · l load · f filter · p clean · 0 all · q quit"
+  L_TITLE="strata-monitor · rustingstrata"
+  L_FROZEN="FROZEN"; L_LIVE="LIVE"; L_STALE="STALE"
+  L_VIEW_PANEL="panel"; L_VIEW_LOG="log"
+  L_HINT="1 panel  2 log  s freeze  r refresh  ? help  q quit"
+  L_HINT_LOG="Tab back to panel  s freeze  e·E·r·d·l·p filters  0 all  f regex  1-9 history  ? help  q quit"
+  L_HELP_T="keys"
+  L_HELP1="1 / 2  switch view (panel / log) without leaving the app"; L_HELP2="s  freeze the display (the data keeps flowing)"
+  L_HELP6="Tab  back to the panel from the log   Esc  close this help"
+  L_HELP3="r  refresh now   ?  this help   q  quit"
+  L_HELP4="log view: e errors  E hard errors  r requests  d decode  l load"
+  L_HELP5="          p errors preset  0 everything  f own regex  Ctrl-C redraw"
+  L_FROZEN_MSG="display frozen, s to resume"
   L_TAIL_OFF="(off)"
 else
   L_STATE="estado"; L_STATE_W="status"; L_SPEED="velocidad"; L_CPU_EXP="expertos"
@@ -99,6 +116,18 @@ else
   L_TAIL_NOFOLLOW="sin seguimiento (no es una terminal): muestro lo que hay ahora"
   L_TAIL_HINT_STATIC="seguimiento/filtros"; L_TAIL_ASK="regex (vacío = quitar el propio)"
   L_TAIL_KEYS="teclas: e err · E err! · r peticiones · d decode · l carga · f filtro · p limpio · 0 todo · q salir"
+  L_TITLE="strata-monitor · rustingstrata"
+  L_FROZEN="CONGELADO"; L_LIVE="EN VIVO"; L_STALE="RANCIO"
+  L_VIEW_PANEL="panel"; L_VIEW_LOG="log"
+  L_HINT="1 panel  2 log  s congelar  r refrescar  ? ayuda  q salir"
+  L_HINT_LOG="Tab vuelve al panel  s congelar  e·E·r·d·l·p filtros  0 todo  f regex  1-9 historial  ? ayuda  q salir"
+  L_HELP_T="teclas"
+  L_HELP1="1 / 2  cambiar de vista (panel / log) sin salir de la app"; L_HELP2="s  congelar la pantalla (los datos siguen entrando)"
+  L_HELP6="Tab  volver al panel desde el log   Esc  cerrar esta ayuda"
+  L_HELP3="r  refrescar ya   ?  esta ayuda   q  salir"
+  L_HELP4="vista log: e errores  E fallos duros  r peticiones  d decode  l carga"
+  L_HELP5="           p preset de errores  0 todo  f regex propio  Ctrl-C repinta"
+  L_FROZEN_MSG="pantalla congelada, s para reanudar"
   L_TAIL_OFF="(desactivado)"
 fi
 
@@ -110,10 +139,32 @@ else echo "strata-monitor: hace falta curl o wget" >&2; exit 2; fi
 
 # Colores solo si hay terminal (o si se fuerza). --no-color los apaga.
 if [ "$COLOR" = never ] || [ ! -t 1 ] || [ -n "${NO_COLOR:-}" ]; then
-  B=""; R=""; G=""; Y=""; D=""
+  B=""; R=""; G=""; Y=""; D=""; C=""; K=""; REV=""
 else
   B=$'\033[1m'; R=$'\033[31m'; G=$'\033[32m'; Y=$'\033[33m'; D=$'\033[0m'
+  C=$'\033[36m'; K=$'\033[2m'; REV=$'\033[7m'
 fi
+
+# Sigma de Mega Man X, en ASCII. Un guiño, no un logo: la Sigma clásica de
+# Capcom dibujada con = y #. Sale en la ayuda (?) y al salir. Se imprime con
+# cat <<'EOF' y no desde una variable: printf interpretaría el salto inicial.
+sigma_art() {
+  local art
+  art=$(cat <<'ART'
+   =============
+  =
+  ==   #######
+  =      ######
+  ==   #######
+  =
+   =============
+ART
+)
+  # sed en varias líneas: la primera no perdía la sangría porque sí, sino
+  # porque printf '%s' con un $art que empieza por salto de línea lo trataba
+  # como texto y /^/ no anclaba. awk añade la sangría sin anclarse a ^.
+  printf '%s\n' "$art" | awk -v r="$R" -v d="$D" '{ print r "  " $0 d }'
+}
 
 # Filtros de la vista de log: todo con -E. Sin filtros, filters_apply NO llama a
 # grep (un patrón vacío para grep casaría todo, pero también un "casi vacío"
@@ -469,43 +520,15 @@ panel_body() {
   fi
   printf '\n  %s%s%s %s   prompt=%s (cache %s)   completion=%s\n' \
     "$B" "$L_REQ" "$D" "${M_REQ:-0}" "$(fmt_n "${M_PT:-0}")" "$(fmt_n "${M_CT:-0}")" "$(fmt_n "${M_OT:-0}")"
-  printf '\n  %s%s%s · %s %ss\n' "$B" "$L_QUIT" "$D" "$L_REFRESH" "$INTERVAL"
+  printf '\n  %s· %s %ss%s\n' "$K" "$L_REFRESH" "$INTERVAL" "$D"
   if [ -t 1 ] && [ -n "$LOG_FILE" ]; then
     printf '  log: %s\n' "$LOG_FILE"
   fi
 }
 
-run_live() {
-  trap 'printf "\n"; exit 0' INT TERM
-  HIST=()
-  while :; do
-    build_snapshot
-    if [ -n "$CUR_TPS" ]; then
-      HIST+=("$CUR_TPS")
-      while [ "${#HIST[@]}" -gt "$SPARK" ]; do HIST=("${HIST[@]:1}"); done
-    fi
-    local sparkline=""
-    if [ "${#HIST[@]}" -gt 0 ]; then
-      sparkline=$(printf '%s\n' "${HIST[@]}" | spark)
-    fi
-    clear_screen
-    header
-    if [ -n "$sparkline" ] && [ "$STATE" != unreachable ]; then
-      printf '  %s%s%s %s tok/s  %s  (min %s / max %s)\n' "$B" "$L_SPEED" "$D" "${CUR_TPS:---}" \
-        "$sparkline" \
-        "$(printf '%s\n' "${HIST[@]}" | sort -n | head -n1)" \
-        "$(printf '%s\n' "${HIST[@]}" | sort -n | tail -n1)"
-    else
-      printf '  %s%s%s %s tok/s\n' "$B" "$L_SPEED" "$D" "${CUR_TPS:---}"
-    fi
-    panel_body
-    sleep "$INTERVAL"
-  done
-}
 
 # ---------- vista de log: tail -f con filtros ----------
-# Letras y su patrón -E. "0" fija el filtro elegido en la última posición de la
-# lista (los filtros se combinan con OR, como grep -E 'a|b').
+# Letras y su patrón -E. Los filtros se combinan con OR, como grep -E 'a|b'.
 default_filters() { FILTERS=("$F_ERR"); }
 filter_pat() {
   case "$1" in
@@ -622,58 +645,104 @@ tail_body() {
 }
 
 # Pantalla completa de la vista de log: se repinta al cambiar los filtros.
-# Sin job control (llamado desde un script) el seguimiento no puede tener grupo
-# propio, así que se deja en primer plano y se ve con un tail normal: Ctrl-C
-# sale como siempre. La vista key-driven completa requiere el menú en terminal.
+# Solo pinta la cola: el seguimiento lo arranca el motor del TUI (tui_loop), para
+# que sea uno solo y no luche con el redibujado.
 tail_screen() {
   clear_screen
   header
-  if [ -o monitor ]; then
-    tail_body last 1
-  else
-    tail_body last 0
-    if [ -r "$LOG_FILE" ] && have tail; then
-      printf '\n  %s\n  ' "${L_TAIL_KEYS:-keys}"
-      follow_color_live
-      wait "$FOLLOW_PID" 2>/dev/null
-    fi
-  fi
-  printf '\n'
+  tail_body last 0
 }
 
 # REPLAY: cuántas líneas del final se muestran al entrar (STRATA_TAIL_LINES o 20).
 TAIL_LINES="${STRATA_TAIL_LINES:-20}"
 
-# ---------- menú ----------
-print_menu() {
-  printf '\n  %s%s%s\n\n' "$B" "$L_MENU_T" "$D"
-  printf '   %s\n   %s\n   %s\n\n' "$L_MENU1" "$L_MENU2" "$L_MENUQ"
-  printf '  %s: ' "$L_MENU_CHOOSE"
+# ---------- TUI: un proceso, dos vistas ----------
+# Inspirado en el monitor de `strata` (Textual): teclas numeradas para saltar
+# de vista sin salir, s para congelar, r para refrescar, ? para la ayuda, y el
+# mismo tab-line que marca dónde estás. Aquí, en bash puro y sin dependencias.
+VIEW="${START_VIEW:-panel}"   # panel | log
+FROZEN=0
+HELP_SHOWN=0
+TAIL_PID=""
+HIST=()             # muestras de tok/s para el sparkline (sobreviven al cambio de vista)
+
+# Cabecera del TUI: título, vista actual, estado de la muestra y qué se ve.
+header() {
+  printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "strata-monitor · $URL"
+  local badge="${L_LIVE}" bc="$G"
+  if [ "$FROZEN" = 1 ]; then badge="${L_FROZEN}"; bc="$Y"
+  elif [ "${STATE:-}" = unreachable ]; then badge="${L_STALE}"; bc="$R"
+  fi
+  TUI_BADGE="$badge" TUI_BADGE_COLOR="$bc" tabs_line
 }
 
-run_menu() {
-  local ans
-  while :; do
-    clear_screen
-    header
-    print_menu
-    IFS= read -r ans || return 0
-    case "$ans" in
-      1) run_live; return 0 ;;
-      2) default_filters; run_tail; return 0 ;;
-      q|Q|"") return 0 ;;
-    esac
-  done
+# Línea de pestañas: la vista actual entre corchetes, como el tab-line de strata.
+# Hasta 40 columnas caben las pestañas; más, se añade la insignia LIVE/FROZEN.
+TABS_BUDGET=40
+tabs_line() {
+  local p="1 ${L_VIEW_PANEL}" l="2 ${L_VIEW_LOG}"
+  [ "$VIEW" = panel ] && p="[$p]" || l="[$l]"
+  if [ "$(tput cols 2>/dev/null || echo 0)" -ge "$TABS_BUDGET" ] 2>/dev/null; then
+    printf '  %s%s%s  %s  %s%s%s\n' "$B" "$p" "$D" "$l" "$TUI_BADGE_COLOR" "$TUI_BADGE" "$D"
+  else
+    printf '  %s%s%s  %s\n' "$B" "$p" "$D" "$l"
+  fi
 }
 
-# Interfaz por teclas de la vista de log. Cada orden relanza el seguimiento
-# desde cero: los filtros nuevos se aplican ya a la cola que se ve.
-#
-# Mecánica: el seguimiento corre en segundo plano con su stdin en /dev/null
-# (si heredara la terminal se comería las teclas del propio filtro). El padre
-# se queda leyendo teclas y, al terminar el hijo, espera su estado con
-# `wait "$pid"` — nunca reespera un PID ya cosechado, que devolvería 127 y
-# haría girar el bucle en vacío.
+help_body() {
+  printf '\n  %s%s%s\n\n' "$B" "$L_HELP_T" "$D"
+  printf '  %s\n  %s\n  %s\n  %s\n  %s\n  %s\n' "$L_HELP1" "$L_HELP2" "$L_HELP6" "$L_HELP3" "$L_HELP4" "$L_HELP5"
+  printf '\n'
+  sigma_art
+}
+
+# Panel: una muestra (o la última si está congelado) + sparkline del histórico.
+panel_frame() {
+  local sparkline="" lo hi
+  if [ "$FROZEN" != 1 ]; then
+    build_snapshot
+    if [ -n "$CUR_TPS" ]; then
+      HIST+=("$CUR_TPS")
+      while [ "${#HIST[@]}" -gt "$SPARK" ]; do HIST=("${HIST[@]:1}"); done
+    fi
+  fi
+  if [ "${#HIST[@]}" -gt 0 ]; then
+    sparkline=$(printf '%s\n' "${HIST[@]}" | spark)
+    lo=$(printf '%s\n' "${HIST[@]}" | sort -n | head -n1)
+    hi=$(printf '%s\n' "${HIST[@]}" | sort -n | tail -n1)
+  fi
+  if [ -n "$sparkline" ] && [ "$STATE" != unreachable ]; then
+    printf '  %s%s%s %s tok/s  %s  (min %s / max %s)\n' "$B" "$L_SPEED" "$D" "${CUR_TPS:---}" \
+      "$sparkline" "$lo" "$hi"
+  else
+    printf '  %s%s%s %s tok/s\n' "$B" "$L_SPEED" "$D" "${CUR_TPS:---}"
+  fi
+  panel_body
+}
+
+# Una tecla del log aplica al filtro. Devuelve 1 si hay que relanzar el seguimiento.
+tail_key() {
+  case "$1" in
+    e|E|r|d|l) FILTERS+=("$(filter_pat "$1")"); return 0 ;;
+    p|P)       default_filters; return 0 ;;
+    0)         FILTERS=(); return 0 ;;
+    f|F)       if [ -n "$FASK" ]; then                    # sustituye el filtro propio
+                 local f out=()
+                 for f in "${FILTERS[@]}"; do [ "$f" = "$FASK" ] || out+=("$f"); done
+                 FILTERS=("${out[@]}")
+               fi
+               tail_restore_tty
+               printf '\n  %s: ' "$L_TAIL_ASK"
+               IFS= read -r tmp_key || tmp_key=""
+               [ -n "$tmp_key" ] && { FILTERS=("$tmp_key" "${FILTERS[@]}"); FASK="$tmp_key"; }
+               tail_raw_mode
+               return 0 ;;
+    [1-9])     [ "$1"0 -le 200 ] 2>/dev/null && TAIL_LINES="$1"0; return 0 ;;
+  esac
+  return 1
+}
+
+# seguir: (re)arranca el tail del log. Una sola sesión a la vez.
 # Mata el seguimiento y su descendencia: con job control el job es un grupo de
 # procesos propio y -PGID se lo lleva entero; si no, se mata el bash del job.
 tail_cleanup() {
@@ -683,63 +752,155 @@ tail_cleanup() {
   return 0
 }
 
+follow_start() {
+  follow_stop
+  FOLLOW_PID=""
+  # --line-buffered: sin él, grep acumula 4 KiB y el log no se mueve en minutos.
+  local lb=""
+  grep --help 2>&1 | grep -q -- '--line-buffered' && lb="--line-buffered"
+  tail -n 0 -F "$LOG_FILE" 2>/dev/null | grep -aE $lb -- "$(filters_join)" | log_color &
+  FOLLOW_PID=$!
+}
+follow_stop() { tail_cleanup; }
+# Terminal: modo crudo sin eco ni canon (una tecla = un evento). ISIG se deja
+# como está: Ctrl-C sigue siendo una señal (no llega como byte) y así el tail
+# del log se repinta; Ctrl-\ sale de emergencia. Restaurar al salir es
+# obligatorio: dejar la terminal sin eco no se nota hasta que es tarde.
 STTY_SAVED=0
+tui_set_raw() { stty -echo -icanon min 1 time 0 2>/dev/null && STTY_SAVED=1; return 0; }
+tail_raw_mode()    { tui_set_raw; }
 tail_restore_tty() { [ "$STTY_SAVED" = 1 ] && stty sane 2>/dev/null; STTY_SAVED=0; return 0; }
-# Se deja ISIG como está: Ctrl-C tiene que ser una señal del terminal (así llega
-# al tail y repinta) y Ctrl-\ sigue sirviendo de salida de emergencia. El padre
-# ignora INT mientras dura esta vista; con -isig el padre nunca lo vería y no
-# habría redibujado en terminales reales.
-tail_raw_mode() { stty -echo -icanon min 1 time 0 2>/dev/null && STTY_SAVED=1; return 0; }
 
-# Ctrl-C mata solo al tail (no al grupo: el padre va en el mismo grupo) y repinta
-# la cola; dos Ctrl-C seguidos salen.
-run_tail() {
-  # f/out: regex personalizado y lista temporal en la tecla f.
-  local tail_pid= key tmp FASK f out
-  # TERM (kill externo / cierre de ventana) y cualquier salida limpian el
-  # seguimiento. INT: el terminal lo manda a todo el grupo del terminal; el
-  # padre debe ignorarlo para poder repintar ("" al instante, sin carrera).
-  trap '' INT
-  trap 'tail_cleanup; tail_restore_tty; printf "\n"; exit 0' TERM EXIT
-  tail_raw_mode
-  tail_screen </dev/null & tail_pid=$!    # /dev/null: el hijo no se come las teclas
-  printf '\n  %s\n  ' "$L_TAIL_KEYS"
+# Bucle principal. Un solo proceso bash: las vistas se repintan aquí mismo y la
+# única tarea externa es el tail -F del log, que solo corre en la vista de log.
+# El reloj y el teclado se unen en un `read -t`: sin sleep ciego y sin dos
+# procesos esperando la misma terminal.
+#
+# Pantallas:
+#   PANEL  se redibuja cada INTERVAL y responde a las teclas al momento
+#   LOG    se pinta una vez; el tail añade líneas; las teclas de filtro repintan
+#   HELP   tapa la vista; se cierra con ? / Esc / q-ayuda y vuelve a la anterior
+tui_loop() {
+  local key tmp_key FASK screen="body" last_tick=-1 painted=0 now timeout
+  trap '' INT                                   # Ctrl-C = repinta, no salir
+  trap 'tui_cleanup; printf "\n"; exit 0' TERM EXIT
+  tui_set_raw
   while :; do
+    if [ "$HELP_SHOWN" = 1 ] && [ "$screen" != help ]; then
+      screen=help; clear_screen; help_body   # tapa la vista
+    elif [ "$VIEW" = panel ] && [ "$screen" != help ]; then
+      now=$(date +%s)
+      if [ "$painted" != 1 ] || [ $((now - last_tick)) -ge "$INTERVAL" ]; then
+        clear_screen; header; panel_frame
+        printf '\n  %s%s%s\n' "$K" "$L_HINT" "$D"
+        last_tick=$now; painted=1; screen=body
+      fi
+      timeout=1
+    elif [ "$VIEW" = log ] && [ "$screen" != help ]; then
+      if [ "$painted" != 1 ]; then
+        clear_screen; header; tail_screen
+        printf '\n  %s%s%s\n' "$K" "$L_HINT_LOG" "$D"
+        [ -r "$LOG_FILE" ] && follow_start
+        painted=1
+      fi
+      timeout=1
+    else
+      timeout=1
+    fi
     key=""
-    IFS= read -r -n1 -s key || key=""
-    # Ctrl-C (sea la señal que corta el read o el byte 0x03 en modo crudo) o
-    # cualquier otra tecla sin efecto: se relanza con los filtros actuales.
+    IFS= read -r -t "$timeout" -n1 -s key || key=""
+    if [ -n "$HELP_SHOWN" ] && [ "$HELP_SHOWN" = 1 ]; then
+      # Con la ayuda abierta solo se aceptan las teclas que la cierran.
+      case "$key" in
+        ''|'?'|h|H|$'\033'|q|Q) HELP_SHOWN=0; painted=0; screen=body ;;
+      esac
+      continue
+    fi
+    [ -n "$key" ] || continue
     case "$key" in
-      q|Q)          tail_cleanup; kill "$tail_pid" 2>/dev/null; wait "$tail_pid" 2>/dev/null
-                    tail_restore_tty; printf "\n"; return 0 ;;
-      e|E|r|d|l)    FILTERS+=("$(filter_pat "$key")") ;;
-      p|P)          default_filters ;;
-      0)            FILTERS=() ;;
-      f|F)          if [ -n "$FASK" ]; then                    # sustituye el filtro propio anterior
-                      local f out=()
-                      for f in "${FILTERS[@]}"; do [ "$f" = "$FASK" ] || out+=("$f"); done
-                      FILTERS=("${out[@]}")
-                    fi
-                    tail_restore_tty
-                    printf '\n  %s: ' "${L_TAIL_ASK:-regex}"
-                    IFS= read -r tmp || tmp=""
-                    [ -n "$tmp" ] && { FILTERS=("$tmp" "${FILTERS[@]}"); FASK="$tmp"; }  # el propio va primero
-                    tail_raw_mode ;;
-      [1-9])        [ "${key}0" -le 200 ] && TAIL_LINES="${key}0" ;;
+      q|Q)       tui_quit; return 0 ;;
+      '?'|h|H)   HELP_SHOWN=1 ;;
+      $'\t')     if [ "$VIEW" = log ]; then follow_stop; VIEW=panel; painted=0; last_tick=-1; fi ;;
+      1)         if [ "$VIEW" != panel ]; then follow_stop; VIEW=panel; painted=0; last_tick=-1; fi ;;
+      2)         if [ "$VIEW" != log ]; then VIEW=log; painted=0; fi ;;
+      s|S)       FROZEN=$((1 - FROZEN)); painted=0; last_tick=-1 ;;
+      r|R)       painted=0; last_tick=-1 ;;
+      *)
+        if [ "$VIEW" = log ]; then
+          if tail_key "$key"; then
+            follow_stop
+            clear_screen; header; tail_screen
+            printf '\n  %s%s%s\n' "$K" "$L_HINT_LOG" "$D"
+            [ -r "$LOG_FILE" ] && follow_start
+          fi
+        fi ;;
     esac
-    tail_cleanup
-    kill "$tail_pid" 2>/dev/null
-    wait "$tail_pid" 2>/dev/null
-    tail_screen </dev/null & tail_pid=$!
-    printf '\n  %s\n  ' "$L_TAIL_KEYS"
   done
 }
 
+tui_cleanup() { follow_stop; tui_tty_restore; }
+tui_quit()    { tui_cleanup; printf '\n'; sigma_art; }
+tui_tty_restore() { tail_restore_tty; }
+
+# ---------- vistas sueltas (sin terminal) ----------
+# Panel en bucle sin terminal (cron, pipe, grabación): sin teclas que atender,
+# solo refresco. La cabecera lleva el mismo tab-line que el TUI, para que una
+# captura se parezca a la app.
+run_live() {
+  trap 'printf "\n"; exit 0' INT TERM
+  HIST=()
+  while :; do
+    build_snapshot
+    if [ -n "$CUR_TPS" ]; then
+      HIST+=("$CUR_TPS")
+      while [ "${#HIST[@]}" -gt "$SPARK" ]; do HIST=("${HIST[@]:1}"); done
+    fi
+    local sparkline=""
+    if [ "${#HIST[@]}" -gt 0 ]; then sparkline=$(printf '%s\n' "${HIST[@]}" | spark); fi
+    clear_screen
+    header
+    if [ -n "$sparkline" ] && [ "$STATE" != unreachable ]; then
+      printf '  %s%s%s %s tok/s  %s  (min %s / max %s)\n' "$B" "$L_SPEED" "$D" "${CUR_TPS:---}" \
+        "$sparkline" "$(printf '%s\n' "${HIST[@]}" | sort -n | head -n1)" \
+        "$(printf '%s\n' "${HIST[@]}" | sort -n | tail -n1)"
+    else
+      printf '  %s%s%s %s tok/s\n' "$B" "$L_SPEED" "$D" "${CUR_TPS:---}"
+    fi
+    panel_body
+    printf '\n  %s%s%s\n' "$K" "$L_HINT" "$D"
+    sleep "$INTERVAL"
+  done
+}
+
+# Vista de log heredada (sin TUI): tail -F en primer plano, Ctrl-C sale.
+run_tail_plain() {
+  trap 'printf "\n"; exit 0' INT TERM
+  clear_screen
+  header
+  tail_body last 0
+  if [ -r "$LOG_FILE" ] && have tail; then
+    printf '\n  %s\n  ' "$L_TAIL_KEYS"
+    follow_color_live
+    wait "$FOLLOW_PID" 2>/dev/null
+  fi
+}
+
+# Vista inicial: el TUI arranca en panel o log (--view / STRATA_VIEW).
+case "${START_VIEW:-panel}" in log*) START_VIEW=log ;; *) START_VIEW=panel ;; esac
+# --tail sin terminal es una captura de la cola (para pipes y tests); con
+# terminal abre el TUI directamente en la vista de log.
+if [ "$MODE" = tail ] && [ -t 0 ] && [ -t 1 ]; then MODE=live; START_VIEW=log; fi
 case "$MODE" in
   json) build_snapshot; emit_json; [ "$STATE" = ok ] ;;
   once) build_snapshot; emit_once ;;
-  live) run_live ;;
+  live) if [ -t 0 ] && [ -t 1 ]; then
+          VIEW="$START_VIEW"; tui_loop
+        elif [ "$START_VIEW" = log ]; then
+          [ "$FILTER_ERR" = 1 ] && default_filters; run_tail_plain
+        else
+          run_live
+        fi ;;
   tail) [ "$FILTER_ERR" = 1 ] && default_filters; tail_body last 0 ;;
-  *) if [ -t 0 ] && [ -t 1 ]; then run_menu
+  *) if [ -t 0 ] && [ -t 1 ]; then VIEW="$START_VIEW"; tui_loop
      else default_filters; tail_body last 0; fi ;;
 esac

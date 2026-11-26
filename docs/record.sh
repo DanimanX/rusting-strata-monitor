@@ -49,7 +49,7 @@ fi
 # El script atiende TERM (trap INT TERM) y sale limpio. --panel: sin el menú,
 # el GIF enseña el panel y no la pregunta de qué ver.
 STRATA_INTERVAL=1 STRATA_SPARK="$SPARKPOINTS" \
-  "$SCRIPT_DIR/bin/strata-monitor" --panel --url "$URL" --no-color --lang en > "$WORK/raw.log" 2>&1 &
+  "$SCRIPT_DIR/bin/strata-monitor" --view panel --url "$URL" --no-color --lang en > "$WORK/raw.log" 2>&1 &
 PANEL=$!
 sleep "$DURATION"
 kill -TERM "$PANEL" 2>/dev/null || true
@@ -66,9 +66,11 @@ awk -v dir="$WORK" '
   have { print > f }
 ' "$WORK/clean.txt"
 
-# Descarta frames truncados por el TERM final: debe estar la línea "estado"
+# Descarta frames truncados por el TERM final: debe estar el panel completo.
+# (Antes el panel eran bloques separados por líneas en blanco sin cabecera; ahora
+# es una cabecera + tab-line + cuerpo, así que el criterio es el tab-line.)
 for f in "$WORK"/frame_*.txt; do
-  grep -q 'Ctrl-C\|estado' "$f" 2>/dev/null || rm -f "$f"
+  grep -q '\[1 panel\]' "$f" 2>/dev/null || rm -f "$f"
 done
 
 FRAMES=$(find "$WORK" -name 'frame_*.txt' | wc -l)

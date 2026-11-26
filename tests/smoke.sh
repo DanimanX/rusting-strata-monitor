@@ -133,6 +133,24 @@ check "--tail con log ilegible lo dice" \
   "printf '%s' \"\$('$BIN' --tail --log /no/such.log --no-color 2>&1)\" | grep -q 'no puedo leer el log'"
 check "--panel sin terminal no hace tail infinito" "timeout 3 '$BIN' --panel --url '$URL' --no-color </dev/null >/dev/null 2>&1; [ \$? -eq 124 ]"
 
+# --- TUI: ayuda con la Sigma y modo no interactivo ---
+check "--help documenta --view" "'$BIN' --help | grep -q -- '--view'"
+check "el arte de Sigma existe en el script" "grep -q 'Sigma de Mega Man X' '$BIN'"
+NB=$(timeout 5 "$BIN" --no-color </dev/null 2>&1 || true)
+check "sin terminal y sin banderas: cola filtrada del log y sale" \
+  "case \"\$NB\" in *'strata-monitor'*' tail '*) true ;; *) false ;; esac"
+check "--panel sin terminal sigue en bucle" "timeout 2 '$BIN' --panel --url '$URL' --no-color </dev/null >/dev/null 2>&1; [ \$? -eq 124 ]"
+
+# --- TUI interactivo en una pty (teclas, congelar, vistas, Sigma, salida) ---
+if python3 -c 'import pty' 2>/dev/null; then
+  # -u: sin él, el heredoc del script traga la entrada estándar y algunas
+  # pruebas se quedan esperando una tecla que nunca llega.
+  TUI=$(python3 -u "$ROOT/tests/tui_pty.py" "$BIN" /tmp/_smoke_tui.log 2>/dev/null </dev/null)
+  for c in "arranca en el panel" "s congela" "ayuda con la Sigma" "abre el log" "aparece sola" "Tab vuelve al panel" "Ctrl-C no mata" "q sale con 0" "se despide"; do
+    check "TUI: $c" "printf '%s' \"\$TUI\" | grep -q '^ok .*$c'"
+  done
+fi
+
 # --- opciones inválidas ---
 "$BIN" --nope >/dev/null 2>&1; RC=$?
 check "opción desconocida sale con 2" "[ $RC -eq 2 ]"

@@ -2,13 +2,14 @@
 
 A small, dependency-light terminal dashboard for a running
 `rustingstrata serve` instance (a Rust inference engine for Qwen3.5/3.6-family
-GGUF models).
+GGUF models). One process, two views: the live panel and the server log, switched
+with `1` and `2`.
 
 ![strata-monitor live panel](docs/demo.gif)
 
-*The GIF above is a real capture: 20 seconds of the panel polling a live server
-while it was serving inference requests (`qwen3.6-35b-a3b`, Vulkan). Nothing in
-it is simulated.*
+*The GIF above is a real capture: the panel polling a live server while it was
+serving inference requests (`qwen3.6-35b-a3b`, Vulkan). Nothing in it is
+simulated.*
 
 ## What it shows
 
@@ -30,14 +31,12 @@ log file. No agent, no exporter, no sidecar.
 ## Quick start
 
 ```bash
-# Menu: 1 = live panel, 2 = the server log in real time. Ctrl-C / q to quit.
+# The app: one process, two views. 1 = panel, 2 = log, q to quit.
 ./bin/strata-monitor
 
-# Straight to the live panel (refreshes every 2 s), no menu.
-./bin/strata-monitor --panel
-
-# The log in real time with severity colours and filters (no menu).
-./bin/strata-monitor --tail --filter-err
+# Start in a given view (same app, no key press needed).
+./bin/strata-monitor --view panel
+./bin/strata-monitor --view log
 
 # One snapshot, suitable for cron, waybar, tmux status or alerting.
 ./bin/strata-monitor --once
@@ -90,9 +89,26 @@ Labels default to Spanish; pass `--lang en` or set `STRATA_LANG=en` for English
 `busy=1` is **not** a failure: with `slots=1` and one generation in flight it is
 the normal operating state.
 
+## Keys
+
+The app runs in one process: switching views does not re-exec or start a second
+monitor, and the throughput history survives the switch. It borrows the shape
+of the `strata` monitor (numbered view tabs, a freeze key, `?` for help) without
+its Python/Textual stack:
+
+```
+1 / 2      panel / log          s      freeze the display (data keeps flowing)
+Tab        log -> panel         r      refresh now
+?          help (with Sigma)    q      quit
+Ctrl-C     redraw, not quit
+```
+
+In the log view `1-9` set the history instead of switching (use `Tab` to come
+back); the title shows `[panel]` or `[log]` so it is always clear where you are.
+
 ## Log view
 
-Option `2` in the menu tails the server log in real time. Lines are coloured by
+The log view tails the server log in real time. Lines are coloured by
 severity (errors red, warnings yellow, hits bold, decode/prefill green) and the
 filters combine with OR, like `grep -E 'a|b'`. Keys:
 
@@ -101,11 +117,12 @@ e  errors + warnings          E  only hard errors (error/fail/panic/OOM)
 r  requests & completions     d  decode/prefill progress
 l  load-time lines            f  your own regex (replaces the previous one)
 p  back to the errors preset  0  no filter (everything)
-1-9  history: 10..90 lines    Ctrl-C  redraw   q  quit
+1-9  history: 10..90 lines    Tab back to the panel
 ```
 
 `Ctrl-C` redraws instead of quitting; `q` (or `Ctrl-\`) exits. Rotation is
 handled: the view follows the file name, so a logrotate rename does not stop it.
+The same switch works from the command line: `--view log --filter-err`.
 
 ## Integration examples
 
@@ -153,8 +170,10 @@ if the default path does not exist.
   weights) — the latter also shows up as page cache, not as "used" memory.
 - The process row is matched by `pgrep -x rustingstrata`, falling back to
   `pgrep -f 'rustingstrata serve'`; use `--proc` if yours is named differently.
-- The log view needs a terminal for the key-driven mode; piped, `--tail` prints
-  the history and exits.
+- The key-driven app needs a terminal; piped, `--tail` prints the log and exits,
+  and `--panel` degrades to a plain refreshing loop.
+- Its only external helper while it runs is one `tail -F` on the log (log view
+  only). Nothing is installed and there is no Python or Node dependency.
 
 ## License
 
