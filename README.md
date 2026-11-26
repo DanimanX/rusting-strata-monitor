@@ -14,7 +14,10 @@ while it was serving inference requests. Nothing in it is simulated.*
 | Field | Source | Meaning |
 |---|---|---|
 | `state` | `GET /health` | `ok` · `loading` · `degraded` · `unreachable` |
+| `model` | `serve.log` → `loaded X` / `model=X` | Alias of the model being served |
 | `uptime` | `strata_uptime_seconds` | Time since the server started |
+| `RAM` + bar | `/proc/meminfo` | Host memory in use / total (`MemTotal - MemAvailable`) |
+| `rustingstrata` | `/proc/PID/status` | Server RSS, split into own pages and mmap (model) |
 | speed + sparkline | `serve.log` → `decode: N tok/s` | Decode throughput, last N samples |
 | `VRAM` + bar | `strata_vram_used_bytes` / `..._total_bytes` | Device memory in use |
 | `experts` | `strata_expert_hits_total` / `strata_expert_misses_total` | Share of routed experts computed on the CPU |
@@ -26,8 +29,14 @@ log file. No agent, no exporter, no sidecar.
 ## Quick start
 
 ```bash
-# Live panel, refreshes every 2 s. Ctrl-C to quit.
+# Menu: 1 = live panel, 2 = the server log in real time. Ctrl-C / q to quit.
 ./bin/strata-monitor
+
+# Straight to the live panel (refreshes every 2 s), no menu.
+./bin/strata-monitor --panel
+
+# The log in real time with severity colours and filters (no menu).
+./bin/strata-monitor --tail --filter-err
 
 # One snapshot, suitable for cron, waybar, tmux status or alerting.
 ./bin/strata-monitor --once
@@ -52,12 +61,17 @@ strata-monitor --json          # one JSON snapshot, exit 0/1
 strata-monitor --interval 5    # refresh interval, seconds
 strata-monitor --url URL       # server base URL (default http://127.0.0.1:8080)
 strata-monitor --log PATH      # server log (default ~/.local/state/rustingstrata/serve.log)
+strata-monitor --filter REGEX  # log filter, repeatable (grep -E, OR'ed)
+strata-monitor --filter-err    # start from the errors preset
+strata-monitor --proc NAME     # process to measure (default rustingstrata)
 strata-monitor --no-color      # no ANSI escapes
 strata-monitor --lang en       # English labels (default: es)
 ```
 
 Environment variables: `STRATA_URL`, `STRATA_INTERVAL`, `STRATA_LOG`,
-`STRATA_SPARK` (sparkline points, default 40) and `STRATA_LANG` (`es` | `en`).
+`STRATA_SPARK` (sparkline points, default 40), `STRATA_TAIL_LINES` (history
+shown when entering the log view, default 20), `STRATA_PROC` and `STRATA_LANG`
+(`es` | `en`).
 `NO_COLOR` is honoured.
 
 Labels default to Spanish; pass `--lang en` or set `STRATA_LANG=en` for English
@@ -74,6 +88,23 @@ Labels default to Spanish; pass `--lang en` or set `STRATA_LANG=en` for English
 
 `busy=1` is **not** a failure: with `slots=1` and one generation in flight it is
 the normal operating state.
+
+## Log view
+
+Option `2` in the menu tails the server log in real time. Lines are coloured by
+severity (errors red, warnings yellow, hits bold, decode/prefill green) and the
+filters combine with OR, like `grep -E 'a|b'`. Keys:
+
+```
+e  errors + warnings          E  only hard errors (error/fail/panic/OOM)
+r  requests & completions     d  decode/prefill progress
+l  load-time lines            f  your own regex (replaces the previous one)
+p  back to the errors preset  0  no filter (everything)
+1-9  history: 10..90 lines    Ctrl-C  redraw   q  quit
+```
+
+`Ctrl-C` redraws instead of quitting; `q` (or `Ctrl-\`) exits. Rotation is
+handled: the view follows the file name, so a logrotate rename does not stop it.
 
 ## Integration examples
 
@@ -115,6 +146,13 @@ if the default path does not exist.
 - The panel reports what the server exposes. There is no GPU temperature or
   host CPU usage here; use `radeontop` or `nvidia-smi` alongside it.
 - `--json` values are `null` when the corresponding metric is unavailable.
+- `RAM` is host memory: `used` means `MemTotal - MemAvailable`. The server's RSS
+  is shown split into own pages (`RssAnon`) and mmap (`RssFile`, mostly the
+  weights) — the latter also shows up as page cache, not as "used" memory.
+- The process row is matched by `pgrep -x rustingstrata`, falling back to
+  `pgrep -f 'rustingstrata serve'`; use `--proc` if yours is named differently.
+- The log view needs a terminal for the key-driven mode; piped, `--tail` prints
+  the history and exits.
 
 ## License
 

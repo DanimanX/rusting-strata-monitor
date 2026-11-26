@@ -41,9 +41,10 @@ if ! "$SCRIPT_DIR/bin/strata-monitor" --once --url "$URL" --no-color >/dev/null 
 fi
 
 # --- 1. capturas: el panel real, un refresco por segundo, sin tty ---
-# El script atiende TERM (trap INT TERM) y sale limpio.
+# El script atiende TERM (trap INT TERM) y sale limpio. --panel: sin el menú,
+# el GIF enseña el panel y no la pregunta de qué ver.
 STRATA_INTERVAL=1 STRATA_SPARK="$SPARKPOINTS" \
-  "$SCRIPT_DIR/bin/strata-monitor" --url "$URL" --no-color --lang en > "$WORK/raw.log" 2>&1 &
+  "$SCRIPT_DIR/bin/strata-monitor" --panel --url "$URL" --no-color --lang en > "$WORK/raw.log" 2>&1 &
 PANEL=$!
 sleep "$DURATION"
 kill -TERM "$PANEL" 2>/dev/null || true

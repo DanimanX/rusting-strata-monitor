@@ -4,20 +4,26 @@
 # Fuentes:
 #   GET /health        -> slots, status, waiting
 #   GET /metrics       -> Prometheus (contadores, VRAM, expertos, uptime)
-#   ~/.local/state/rustingstrata/serve.log -> líneas "decode: N tok/s, M tok"
+#   ~/.local/state/rustingstrata/serve.log -> modelo, "decode: N tok/s, M tok", errores
+#   /proc               -> RAM del sistema y del proceso rustingstrata
 #
 # Uso:
-#   strata-monitor                 # panel en vivo (refresco 2 s, Ctrl-C para salir)
+#   strata-monitor                 # menú: 1 = panel (refresco 2 s), 2 = log en vivo
+#   strata-monitor --panel         # panel en vivo, sin menú (como antes)
+#   strata-monitor --tail          # cola del log filtrada, sin seguimiento (para pipes)
 #   strata-monitor --once          # una sola captura y sale (para cron/scripts)
 #   strata-monitor --json          # una sola captura en JSON (jq-friendly)
 #   strata-monitor --interval 5    # refresco del panel en segundos
 #   strata-monitor --url URL       # otro servidor (def. http://127.0.0.1:8080)
 #   strata-monitor --log PATH      # otro fichero de log
+#   strata-monitor --filter REGEX  # filtro del log, repetible (se combinan con OR)
+#   strata-monitor --filter-err    # parte del preset de errores
+#   strata-monitor --proc NAME     # proceso a medir (def. rustingstrata)
 #   strata-monitor --no-color      # sin secuencias ANSI
 #   strata-monitor --lang en       # etiquetas en inglés (es por defecto)
 #
 # Entorno: STRATA_URL, STRATA_INTERVAL, STRATA_LOG, STRATA_SPARK (puntos del gráfico),
-#          STRATA_LANG (es|en)
+#          STRATA_TAIL_LINES (historial del log, def. 20), STRATA_PROC, STRATA_LANG (es|en)
 #
 # Salida: 0 si el servidor está sano; 1 si no responde o no está sano.
 # Estados: ok | loading | degraded | unreachable
@@ -29,21 +35,30 @@ URL="${STRATA_URL:-http://127.0.0.1:8080}"
 INTERVAL="${STRATA_INTERVAL:-2}"
 LOG_FILE="${STRATA_LOG:-$HOME/.local/state/rustingstrata/serve.log}"
 SPARK="${STRATA_SPARK:-40}"
+PROC_NAME="${STRATA_PROC:-rustingstrata}"
 CURL_TIMEOUT=5
 COLOR=auto
 LANG_UI="${STRATA_LANG:-es}"    # es | en
 
-MODE=live
+MODE=""          # vacío = menú si hay terminal
+FILTERS=()       # filtros de la vista de log (-E extended regex)
+FILTER_ERR=0     # --filter-err: parte del preset de errores
 while [ $# -gt 0 ]; do
   case "$1" in
+    --panel)    MODE=live ;;
+    --tail)     MODE=tail ;;
     --once)     MODE=once ;;
     --json)     MODE=json ;;
     --interval) INTERVAL="${2:?falta valor para --interval}"; shift ;;
     --url)      URL="${2:?falta valor para --url}"; shift ;;
     --log)      LOG_FILE="${2:?falta valor para --log}"; shift ;;
+    --filter)   [ $# -ge 2 ] || { echo "falta valor para --filter" >&2; exit 2; }
+                [ -n "$2" ] && FILTERS+=("$2"); shift ;;   # vacío = sin filtro
+    --filter-err) FILTER_ERR=1 ;;                         # preset de errores
+    --proc)     PROC_NAME="${2:?falta valor para --proc}"; shift ;;
     --no-color) COLOR=never ;;
     --lang)     LANG_UI="${2:?falta valor para --lang}"; shift ;;
-    -h|--help)  sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)  sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "strata-monitor: opción desconocida: $1 (usa --help)" >&2; exit 2 ;;
   esac
   shift
@@ -55,12 +70,36 @@ if [ "${LANG_UI%%-*}" = "en" ]; then
   L_STATE="state"; L_STATE_W="status"; L_SPEED="speed"; L_CPU_EXP="experts"
   L_EXP_ON="%s%% on CPU"; L_REQ="requests"; L_NORESP="NO RESPONSE"
   L_DOWN="is not answering /health"; L_RUNNING="is it running?"
-  L_QUIT="Ctrl-C to quit"; L_REFRESH="refresh"
+  L_QUIT="Ctrl-C to quit"; L_REFRESH="refresh"; L_MODEL="model"
+  L_MENU_T="strata-monitor — what do you want to see?"
+  L_MENU1="1) live panel (state, model, VRAM, RAM, process, speed)"
+  L_MENU2="2) log in real time (tail -f with severity colours and filters)"
+  L_MENUQ="q) quit"
+  L_MENU_CHOOSE="option"
+  L_TAIL_FILTER="filters"; L_TAIL_LINES="history"
+  L_TAIL_HINT="(e err E err! r req d dec l load · a number=line · f TEXT custom · p clean filters · 0 all · q quit)"
+  L_TAIL_NONE="all"; L_NOLOG="no readable log"
+  L_TAIL_NOFOLLOW="not following (not a terminal): showing what is there now"
+  L_TAIL_HINT_STATIC="follow/filters"; L_TAIL_ASK="regex (empty = drop the custom one)"
+  L_TAIL_KEYS="keys: e err · E err! · r requests · d decode · l load · f filter · p clean · 0 all · q quit"
+  L_TAIL_OFF="(off)"
 else
   L_STATE="estado"; L_STATE_W="status"; L_SPEED="velocidad"; L_CPU_EXP="expertos"
   L_EXP_ON="%s%% en CPU"; L_REQ="peticiones"; L_NORESP="SIN RESPUESTA"
   L_DOWN="no contesta /health"; L_RUNNING="¿está corriendo?"
-  L_QUIT="Ctrl-C para salir"; L_REFRESH="refresco"
+  L_QUIT="Ctrl-C para salir"; L_REFRESH="refresco"; L_MODEL="modelo"
+  L_MENU_T="strata-monitor — ¿qué quieres ver?"
+  L_MENU1="1) panel en vivo (estado, modelo, VRAM, RAM, proceso, velocidad)"
+  L_MENU2="2) log en tiempo real (tail -f con colores por gravedad y filtros)"
+  L_MENUQ="q) salir"
+  L_MENU_CHOOSE="opción"
+  L_TAIL_FILTER="filtros"; L_TAIL_LINES="historial"
+  L_TAIL_HINT="(e err E err! r peticiones d decode l carga · número=cola · f TEXTO propio · p limpio · 0 todo · q salir)"
+  L_TAIL_NONE="todo"; L_NOLOG="no puedo leer el log"
+  L_TAIL_NOFOLLOW="sin seguimiento (no es una terminal): muestro lo que hay ahora"
+  L_TAIL_HINT_STATIC="seguimiento/filtros"; L_TAIL_ASK="regex (vacío = quitar el propio)"
+  L_TAIL_KEYS="teclas: e err · E err! · r peticiones · d decode · l carga · f filtro · p limpio · 0 todo · q salir"
+  L_TAIL_OFF="(desactivado)"
 fi
 
 # ---------- utilidades ----------
@@ -75,6 +114,15 @@ if [ "$COLOR" = never ] || [ ! -t 1 ] || [ -n "${NO_COLOR:-}" ]; then
 else
   B=$'\033[1m'; R=$'\033[31m'; G=$'\033[32m'; Y=$'\033[33m'; D=$'\033[0m'
 fi
+
+# Filtros de la vista de log: todo con -E. Sin filtros, filters_apply NO llama a
+# grep (un patrón vacío para grep casaría todo, pero también un "casi vacío"
+# sería un error de regex: se trata el caso explícitamente).
+F_ERR='([Ee]rror|[Ff]ail(ed|ure)?|panick|[Tt]imed ?out|[Tt]imeout|[Ff]atal|WARNING|[Ww]arn(ing)?|assertion|unreachable|refused|denied|[Oo][Oo][Mm]|[Bb]roken pipe|not found|invalid|corrupt)'
+F_ERR_STRONG='([Ee]rror|[Ff]ail(ed|ure)?|panick|[Ff]atal|[Tt]imed ?out|[Tt]imeout|assertion|[Oo][Oo][Mm])'
+F_REQ='request|done|prefill|cancel'
+F_DEC='decode:|prefill:'
+F_LOAD='listen|load(ed|ing)|page cache|vulkan|plan:|template|expert'
 
 # Valor numérico de /metrics: metric_get <texto> <nombre>
 metric_get() { printf '%s\n' "$1" | awk -v k="$2" '$1 == k { print $2; found=1; exit } END { if (!found) print "" }'; }
@@ -92,6 +140,16 @@ fmt_mem() {
     if (t + 0 <= 0) { print "-"; exit }
     gb = 1024.0 * 1024 * 1024
     printf "%.1f / %.1f GiB (%.0f%%)", u / gb, t / gb, (u * 100.0) / t
+  }'
+}
+
+# Tamaño legible y siempre de ancho fijo: "  16.0 GiB" / " 512.0 MiB".
+fmt_size() {
+  awk -v b="${1:-0}" 'BEGIN {
+    if (b == "" || b < 0) { printf "%9s", "-"; exit }
+    if (b >= 1024.0^3)      printf "%6.1f GiB", b / 1024.0^3
+    else if (b >= 1024.0^2) printf "%6.1f MiB", b / 1024.0^2
+    else                    printf "%6.1f KiB", b / 1024.0
   }'
 }
 
@@ -115,6 +173,16 @@ fmt_uptime() {
     else if (h > 0) printf "%dh %02dm %02ds", h, m, s
     else            printf "%dm %02ds", m, s
   }'
+}
+
+# Línea de RSS del proceso: reparto real (propias vs. mmap del modelo).
+mem_proc_line() {
+  [ -n "$PROC_RSS" ] || return 0
+  local l1 l2
+  if [ "${LANG_UI%%-*}" = en ]; then l1="own"; l2="mmap"; else l1="propias"; l2="mmap"; fi
+  printf '  %s%s%s  %s  (%s %s + %s %s)  pid %s\n' "$B" "$PROC_NAME" "$D" \
+    "$(fmt_size "$PROC_RSS")" "$l1" "$(fmt_size "$PROC_ANON")" "$l2" "$(fmt_size "$PROC_FILE")" \
+    "${PROC_PIDS// /,}"
 }
 
 # bar <actual> <total> <ancho>
@@ -153,6 +221,92 @@ cur_toks() {
     sed -n 's/.*decode: \([0-9.]*\) tok\/s.*/\1/p'
 }
 
+# RAM del sistema desde /proc/meminfo: SYS_TOTAL, SYS_USED, SYS_AVAIL, SYS_CACHE
+# "usada" = MemTotal - MemAvailable (lo que usa `free -m` en su columna used).
+collect_sys_mem() {
+  SYS_TOTAL=""; SYS_USED=""; SYS_AVAIL=""; SYS_CACHE=""
+  [ -r /proc/meminfo ] || return 0
+  local vals
+  vals=$(awk '
+    /^MemTotal:/     { t = $2 * 1024 }
+    /^MemAvailable:/ { a = $2 * 1024 }
+    /^Cached:/       { c = $2 * 1024 }
+    /^SReclaimable:/ { s = $2 * 1024 }
+    END { if (t > 0) print t, (a == "" ? 0 : t - a), (a == "" ? "" : a), (c + s) }
+  ' /proc/meminfo)
+  [ -n "$vals" ] || return 0
+  read -r SYS_TOTAL SYS_USED SYS_AVAIL SYS_CACHE <<<"$vals"
+}
+
+# PIDs del servidor: primero el proceso exacto (pgrep -x), luego coincidencia laxa.
+proc_pids() {
+  local pids
+  if have pgrep; then
+    pids=$(pgrep -x "$PROC_NAME" 2>/dev/null)
+    [ -n "$pids" ] || pids=$(pgrep -f "$PROC_NAME serve" 2>/dev/null)
+    printf '%s\n' "$pids" | sed '/^$/d'
+  fi
+}
+
+# Stats del proceso (sumados si hay varios): RSS total, residente propio (RssAnon),
+# CPU % acumulada, hilos y etapa de carga. "page cache" no es memoria propia:
+# el modelo mapeado aparece en RssFile y se informa aparte.
+collect_proc() {
+  PROC_PIDS=$(proc_pids | tr '\n' ' '); PROC_PIDS=${PROC_PIDS% }
+  PROC_RSS=""; PROC_ANON=""; PROC_FILE=""; PROC_CPU=""; PROC_THREADS=""; PROC_STAGE=""
+  [ -n "$PROC_PIDS" ] || return 0
+  local p first=1 hz stage cpu r an fi th
+  for p in $PROC_PIDS; do
+    [ -r "/proc/$p/status" ] || continue
+    stage=$(awk '/^VmRSS:/ { if ($2 < 1024) print "loading"; else print "serving" }' "/proc/$p/status")
+    if [ -n "$first" ]; then
+      PROC_STAGE=$stage
+      # % CPU acumulada desde el arranque del proceso. NO se usa el mtime de
+      # /proc/PID (varía con el montaje): starttime(ticks)/HZ + btime, o etimes.
+      hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+      cpu=$(awk -v hz="$hz" -v bt="$(awk '$1 == "btime" { print $2 }' /proc/stat 2>/dev/null)" '
+        { for (i = 14; i <= 15; i++) c += $i; st = $22 }
+        END {
+          if (bt + 0 <= 0 || st + 0 <= 0) exit
+          alive = systime() - (bt + st / hz)
+          if (alive < 1) alive = 1
+          printf "%.0f", 100.0 * c / hz / alive
+        }' "/proc/$p/stat" 2>/dev/null)
+      [ -n "$cpu" ] && PROC_CPU=$cpu
+    fi
+    first=""
+    read -r r an fi th <<EOF
+$(awk '/^VmRSS:/ { r = $2 } /^RssAnon:/ { a = $2 } /^RssFile:/ { f = $2 } /^Threads:/ { t = $2 }
+         END { print r + 0, a + 0, f + 0, t + 0 }' "/proc/$p/status")
+EOF
+    PROC_RSS=$(( ${PROC_RSS:-0} + r * 1024 ))
+    PROC_ANON=$(( ${PROC_ANON:-0} + an * 1024 ))
+    PROC_FILE=$(( ${PROC_FILE:-0} + fi * 1024 ))
+    PROC_THREADS=$(( ${PROC_THREADS:-0} + th ))
+  done
+  [ -n "$PROC_RSS" ] || { PROC_RSS=""; PROC_ANON=""; PROC_FILE=""; }
+}
+
+# Modelo en uso. El log es la fuente buena: "loaded qwen3.6-35b-a3b" al cargar y
+# "model=X" en cada línea request/done. Si el log no está, se deduce del proceso.
+collect_model() {
+  MODEL=""
+  if [ -r "$LOG_FILE" ]; then
+    MODEL=$(grep -aE '\] loaded |\] loading |model=' "$LOG_FILE" 2>/dev/null | tail -n 1 |
+      sed -n -e 's/.*\] loaded \([^ ,]*\).*/\1/p' \
+             -e 's/.*\] loading \(.*\)\.gguf.*/\1/p' \
+             -e 's/.*model=\([^ ,]*\).*/\1/p')
+    MODEL=${MODEL##*/}
+  fi
+  if [ -z "$MODEL" ] && [ -n "$PROC_PIDS" ]; then
+    MODEL=$(tr '\0' '\n' 2>/dev/null < "/proc/${PROC_PIDS%% *}/cmdline" |
+      awk '/^--alias$/ { a = 1; next } a { print; exit }
+           /^--model$/ { m = 1; next }
+           m { print; exit }')
+    MODEL=${MODEL##*/}; MODEL=${MODEL%.gguf}
+  fi
+}
+
 # ---------- captura ----------
 build_snapshot() {
   local health metrics ok=0
@@ -183,6 +337,9 @@ build_snapshot() {
   M_EM=$(metric_get "$METRICS" strata_expert_misses_total)
 
   CUR_TPS=$(cur_toks)
+  collect_sys_mem
+  collect_proc
+  collect_model
 
   EXP_PCT=""
   if [ -n "$M_EH" ] && [ -n "$M_EM" ]; then
@@ -216,6 +373,13 @@ emit_json() {
     "$(n "$M_CT")" "$(n "$M_OT")"
   printf '"vram_used_bytes":%s,"vram_total_bytes":%s,"ram_cap_bytes":%s,' \
     "$(n "$M_VU")" "$(n "$M_VT")" "$(n "$M_RC")"
+  printf '"ram_total_bytes":%s,"ram_used_bytes":%s,"ram_available_bytes":%s,"ram_cache_bytes":%s,' \
+    "$(n "$SYS_TOTAL")" "$(n "$SYS_USED")" "$(n "$SYS_AVAIL")" "$(n "$SYS_CACHE")"
+  printf '"proc_rss_bytes":%s,"proc_anon_bytes":%s,"proc_file_bytes":%s,"proc_cpu_pct":%s,' \
+    "$(n "$PROC_RSS")" "$(n "$PROC_ANON")" "$(n "$PROC_FILE")" "$(n "$PROC_CPU")"
+  printf '"proc_threads":%s,"proc_stage":"%s","proc_pids":"%s",' \
+    "$(n "$PROC_THREADS")" "${PROC_STAGE:-}" "${PROC_PIDS:-}"
+  printf '"model":"%s",' "$MODEL"
   printf '"expert_hits_total":%s,"expert_misses_total":%s,"cpu_expert_pct":%s,' \
     "$(n "$M_EH")" "$(n "$M_EM")" "$(n "$EXP_PCT")"
   printf '"decode_tok_s":%s,"url":"%s","log":"%s"}\n' "$tps" "$URL" "$LOG_FILE"
@@ -237,12 +401,21 @@ emit_once() {
     return 1
   fi
   printf 'url:        %s\n' "$URL"
+  printf '%-11s %s\n' "$( [ "${LANG_UI%%-*}" = en ] && echo model || echo modelo):" "${MODEL:--}"
   printf '%-11s %s   (status=%s slots=%s busy=%s waiting=%s)\n' "$l_state:" \
     "$STATE" "${H_STATUS:-?}" "${M_SLOTS:-${H_SLOTS:-?}}" "${M_BUSY:-0}" "${M_WAIT:-${H_WAITING:-0}}"
   printf '%-11s %s\n' "uptime:" "$(fmt_uptime "${M_UP_S:-0}")"
   printf '%-11s %s  prompt=%s (cache %s)  completion=%s\n' "$l_req:" \
     "${M_REQ:-0}" "$(fmt_n "${M_PT:-0}")" "$(fmt_n "${M_CT:-0}")" "$(fmt_n "${M_OT:-0}")"
   printf '%-11s %s\n' "VRAM:" "$(fmt_mem "${M_VU:-0}" "${M_VT:-0}")"
+  # RAM: sistema (usada/total) y lo que ocupa el servidor.
+  if [ -n "$SYS_TOTAL" ]; then
+    printf '%-11s %s / %s (%s%%)\n' "RAM:" "$(fmt_size "$SYS_USED")" "$(fmt_size "$SYS_TOTAL")" \
+      "$(awk -v u="$SYS_USED" -v t="$SYS_TOTAL" 'BEGIN { printf "%.0f", u * 100 / t }')"
+  else
+    printf '%-11s -\n' "RAM:"
+  fi
+  mem_proc_line
   if [ "${LANG_UI%%-*}" = "en" ]; then
     printf '%-11s GPU=%s CPU=%s%s\n' "$l_exp:" "$(fmt_n "${M_EH:-0}")" "$(fmt_n "${M_EM:-0}")" \
       "${EXP_PCT:+ (${EXP_PCT}% on CPU)}"
@@ -274,9 +447,22 @@ panel_body() {
   printf '\n  %s%s%s   %s%s%s   status=%s  slots=%s  busy=%s  waiting=%s\n' \
     "$B" "$L_STATE" "$D" "$st_color" "$STATE" "$D" "${H_STATUS:-?}" \
     "${M_SLOTS:-${H_SLOTS:-?}}" "${M_BUSY:-0}" "${M_WAIT:-${H_WAITING:-0}}"
-  printf '  %suptime%s   %s\n' "$B" "$D" "$(fmt_uptime "${M_UP_S:-0}")"
+  printf '  %s%s%s   %s\n' "$B" "$L_MODEL" "$D" "${MODEL:--}"
+  printf '  %suptime%s   %s%s\n' "$B" "$D" "$(fmt_uptime "${M_UP_S:-0}")" \
+    "${PROC_CPU:+   CPU ${PROC_CPU}%  hilos ${PROC_THREADS}}"
   printf '\n  %sVRAM%s     %s  %s\n' "$B" "$D" "$(bar "$vram_pct" 100 24)" \
     "$(fmt_mem "${M_VU:-0}" "${M_VT:-0}")"
+  # RAM del sistema y reparto real del proceso (propias vs. mmap del modelo).
+  if [ -n "$SYS_TOTAL" ]; then
+    local sys_pct
+    sys_pct=$(awk -v u="$SYS_USED" -v t="$SYS_TOTAL" 'BEGIN { printf "%.0f", (t > 0) ? u * 100 / t : 0 }')
+    printf '  %sRAM%s      %s  %s / %s (%s%%)%s\n' "$B" "$D" "$(bar "$sys_pct" 100 24)" \
+      "$(fmt_size "$SYS_USED")" "$(fmt_size "$SYS_TOTAL")" "$sys_pct" \
+      "${SYS_CACHE:+   cache $(fmt_size "$SYS_CACHE")}"
+  else
+    printf '  %sRAM%s      -\n' "$B" "$D"
+  fi
+  mem_proc_line
   if [ -n "$EXP_PCT" ]; then
     printf "  %s%s%s $L_EXP_ON  (GPU=%s  CPU=%s)\\n" "$B" "$L_CPU_EXP" "$D" "$EXP_PCT" \
       "$(fmt_n "${M_EH:-0}")" "$(fmt_n "${M_EM:-0}")"
@@ -317,8 +503,243 @@ run_live() {
   done
 }
 
+# ---------- vista de log: tail -f con filtros ----------
+# Letras y su patrón -E. "0" fija el filtro elegido en la última posición de la
+# lista (los filtros se combinan con OR, como grep -E 'a|b').
+default_filters() { FILTERS=("$F_ERR"); }
+filter_pat() {
+  case "$1" in
+    e) printf '%s' "$F_ERR" ;;
+    E) printf '%s' "$F_ERR_STRONG" ;;
+    r) printf '%s' "$F_REQ" ;;
+    d) printf '%s' "$F_DEC" ;;
+    l) printf '%s' "$F_LOAD" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+filters_join() {
+  local out="" f
+  for f in "${FILTERS[@]}"; do
+    [ -n "$out" ] && out+="|"
+    out+="($f)"
+  done
+  # sin filtros: cadena vacía, y filters_apply la interpreta como "pasa todo"
+  printf '%s' "$out"
+}
+filters_desc() {
+  [ "${#FILTERS[@]}" -gt 0 ] || { printf '%s' "${L_TAIL_NONE:-all}"; return; }
+  local f out=""
+  for f in "${FILTERS[@]}"; do
+    case "$f" in
+      "$F_ERR")        f="err" ;;
+      "$F_ERR_STRONG") f="err!" ;;
+      "$F_REQ")        f="req" ;;
+      "$F_DEC")        f="dec" ;;
+      "$F_LOAD")       f="load" ;;
+    esac
+    out+="${out:+, }$f"
+  done
+  printf '%s' "$out"
+}
+filters_apply() {
+  if [ -n "$1" ]; then grep -aE -- "$1"; else cat; fi
+}
+
+# Color de una línea del log por severidad (solo si hay color).
+log_color() {
+  local ln
+  while IFS= read -r ln; do
+    if [ -z "$G" ]; then printf '%s\n' "$ln"
+    elif printf '%s' "$ln" | grep -qE -- "$F_ERR_STRONG"; then printf '%s%s%s\n' "$R" "$ln" "$D"
+    elif printf '%s' "$ln" | grep -qE -- "$F_ERR"; then printf '%s%s%s\n' "$Y" "$ln" "$D"
+    elif printf '%s' "$ln" | grep -qE -- 'decode:|prefill:'; then printf '%s%s%s\n' "$G" "$ln" "$D"
+    elif printf '%s' "$ln" | grep -qE -- 'request:|done:'; then printf '%s%s%s\n' "$B" "$ln" "$D"
+    else printf '%s\n' "$ln"
+    fi
+  done
+}
+
+# Seguimiento en vivo: tail -f sobre el log, filtrado por línea y coloreado.
+# --line-buffered es obligatorio: sin él, grep acumula en un búfer de bloque y
+# no se vería nada hasta llenar 4 KiB (el log de decode tarda minutos en llegar).
+#
+# Se arranca como tarea en segundo plano DENTRO del shell interactivo (job
+# control activo): así bash le da su propio grupo de proceso. Con job control
+# apagado (todo hijo de un script) el grupo sería el del padre y un Ctrl-C del
+# terminal mataría a los dos. Con grupo propio, Ctrl-C solo alcanza al tail (el
+# del terminal es el grupo en primer plano) y el padre, que ignora INT, sigue.
+follow_color_live() {
+  local pat lb=""
+  pat=$(filters_join)
+  grep --help 2>&1 | grep -q -- '--line-buffered' && lb="--line-buffered"
+  # tail -F: sigue el nombre y reabre si el log rota (logrotate).
+  { tail -n 0 -F "$LOG_FILE" 2>/dev/null | grep -aE $lb -- "$pat" | log_color; } &
+  FOLLOW_PID=$!
+}
+
+# Cuerpo de la vista de log; también es lo que se captura en modo no-tty
+# (así los tests pueden ejercitarla sin terminal).
+tail_body() {
+  local start=${1:-all} follow=${2:-0} lines
+  lines=${TAIL_LINES:-0}
+  printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "strata-monitor · tail · $LOG_FILE"
+  if [ ! -r "$LOG_FILE" ]; then
+    printf '\n  %s %s\n' "${L_NOLOG:-no readable log}" "$LOG_FILE"
+    return 0
+  fi
+  printf '  %s: %s   %s: %s   %s\n' "${L_TAIL_FILTER:-filters}" "$(filters_desc)" \
+    "${L_TAIL_LINES:-lines}" "${lines:-all}" "${L_TAIL_HINT}"
+  # Desde la línea `start` del fichero (1-based) o solo la cola si start=last.
+  # El recorte se hace sobre las líneas YA filtradas: lo que se ve es la cola
+  # de lo relevante, no lo que quedara tras descartar 20 líneas del fichero.
+  if [ "$start" = all ]; then
+    filters_apply "$(filters_join)" < "$LOG_FILE" | log_color
+  elif [ "$start" = last ]; then
+    filters_apply "$(filters_join)" < "$LOG_FILE" | tail -n "${lines:-20}" | log_color
+  else
+    tail -n +"$start" "$LOG_FILE" 2>/dev/null | filters_apply "$(filters_join)" | log_color
+  fi
+  if [ "$follow" != 1 ]; then
+    if [ -t 1 ] && [ -z "${STRATA_NO_HINT:-}" ]; then
+      printf '\n  %s %s\n' "${L_TAIL_HINT_STATIC:-follow/filters:}" \
+        "${L_TAIL_KEYS:-e err · E err! · r requests · d decode · l load · f filter · p clean · 0 all · q quit}"
+    else
+      printf '\n  %s\n' "${L_TAIL_NOFOLLOW:-not following (no terminal): showing what is there now}"
+    fi
+    return 0
+  fi
+  # Seguimiento desde el final del fichero ya leído. La espera de línea nueva la
+  # hace `tail -f` directamente sobre el log (nada de FIFO intermedia: un lector
+  # que muere por SIGPIPE dejaría al escritor bloqueado para siempre).
+  # tail -f solo escribe en stdout al completar una línea: el filtro ya trabaja
+  # por líneas, sin búfer de por medio, y Ctrl-C mata al grupo entero.
+  local nlines=0
+  [ -r "$LOG_FILE" ] && nlines=$(wc -l < "$LOG_FILE" 2>/dev/null)
+  if [ "${nlines:-0}" -gt 0 ] && have tail; then
+    follow_color_live
+  fi
+  return 0
+}
+
+# Pantalla completa de la vista de log: se repinta al cambiar los filtros.
+# Sin job control (llamado desde un script) el seguimiento no puede tener grupo
+# propio, así que se deja en primer plano y se ve con un tail normal: Ctrl-C
+# sale como siempre. La vista key-driven completa requiere el menú en terminal.
+tail_screen() {
+  clear_screen
+  header
+  if [ -o monitor ]; then
+    tail_body last 1
+  else
+    tail_body last 0
+    if [ -r "$LOG_FILE" ] && have tail; then
+      printf '\n  %s\n  ' "${L_TAIL_KEYS:-keys}"
+      follow_color_live
+      wait "$FOLLOW_PID" 2>/dev/null
+    fi
+  fi
+  printf '\n'
+}
+
+# REPLAY: cuántas líneas del final se muestran al entrar (STRATA_TAIL_LINES o 20).
+TAIL_LINES="${STRATA_TAIL_LINES:-20}"
+
+# ---------- menú ----------
+print_menu() {
+  printf '\n  %s%s%s\n\n' "$B" "$L_MENU_T" "$D"
+  printf '   %s\n   %s\n   %s\n\n' "$L_MENU1" "$L_MENU2" "$L_MENUQ"
+  printf '  %s: ' "$L_MENU_CHOOSE"
+}
+
+run_menu() {
+  local ans
+  while :; do
+    clear_screen
+    header
+    print_menu
+    IFS= read -r ans || return 0
+    case "$ans" in
+      1) run_live; return 0 ;;
+      2) default_filters; run_tail; return 0 ;;
+      q|Q|"") return 0 ;;
+    esac
+  done
+}
+
+# Interfaz por teclas de la vista de log. Cada orden relanza el seguimiento
+# desde cero: los filtros nuevos se aplican ya a la cola que se ve.
+#
+# Mecánica: el seguimiento corre en segundo plano con su stdin en /dev/null
+# (si heredara la terminal se comería las teclas del propio filtro). El padre
+# se queda leyendo teclas y, al terminar el hijo, espera su estado con
+# `wait "$pid"` — nunca reespera un PID ya cosechado, que devolvería 127 y
+# haría girar el bucle en vacío.
+# Mata el seguimiento y su descendencia: con job control el job es un grupo de
+# procesos propio y -PGID se lo lleva entero; si no, se mata el bash del job.
+tail_cleanup() {
+  [ -n "${FOLLOW_PID:-}" ] || return 0
+  kill -- "-$FOLLOW_PID" 2>/dev/null || kill "$FOLLOW_PID" 2>/dev/null
+  FOLLOW_PID=""
+  return 0
+}
+
+STTY_SAVED=0
+tail_restore_tty() { [ "$STTY_SAVED" = 1 ] && stty sane 2>/dev/null; STTY_SAVED=0; return 0; }
+# Se deja ISIG como está: Ctrl-C tiene que ser una señal del terminal (así llega
+# al tail y repinta) y Ctrl-\ sigue sirviendo de salida de emergencia. El padre
+# ignora INT mientras dura esta vista; con -isig el padre nunca lo vería y no
+# habría redibujado en terminales reales.
+tail_raw_mode() { stty -echo -icanon min 1 time 0 2>/dev/null && STTY_SAVED=1; return 0; }
+
+# Ctrl-C mata solo al tail (no al grupo: el padre va en el mismo grupo) y repinta
+# la cola; dos Ctrl-C seguidos salen.
+run_tail() {
+  # f/out: regex personalizado y lista temporal en la tecla f.
+  local tail_pid= key tmp FASK f out
+  # TERM (kill externo / cierre de ventana) y cualquier salida limpian el
+  # seguimiento. INT: el terminal lo manda a todo el grupo del terminal; el
+  # padre debe ignorarlo para poder repintar ("" al instante, sin carrera).
+  trap '' INT
+  trap 'tail_cleanup; tail_restore_tty; printf "\n"; exit 0' TERM EXIT
+  tail_raw_mode
+  tail_screen </dev/null & tail_pid=$!    # /dev/null: el hijo no se come las teclas
+  printf '\n  %s\n  ' "$L_TAIL_KEYS"
+  while :; do
+    key=""
+    IFS= read -r -n1 -s key || key=""
+    # Ctrl-C (sea la señal que corta el read o el byte 0x03 en modo crudo) o
+    # cualquier otra tecla sin efecto: se relanza con los filtros actuales.
+    case "$key" in
+      q|Q)          tail_cleanup; kill "$tail_pid" 2>/dev/null; wait "$tail_pid" 2>/dev/null
+                    tail_restore_tty; printf "\n"; return 0 ;;
+      e|E|r|d|l)    FILTERS+=("$(filter_pat "$key")") ;;
+      p|P)          default_filters ;;
+      0)            FILTERS=() ;;
+      f|F)          if [ -n "$FASK" ]; then                    # sustituye el filtro propio anterior
+                      local f out=()
+                      for f in "${FILTERS[@]}"; do [ "$f" = "$FASK" ] || out+=("$f"); done
+                      FILTERS=("${out[@]}")
+                    fi
+                    tail_restore_tty
+                    printf '\n  %s: ' "${L_TAIL_ASK:-regex}"
+                    IFS= read -r tmp || tmp=""
+                    [ -n "$tmp" ] && { FILTERS=("$tmp" "${FILTERS[@]}"); FASK="$tmp"; }  # el propio va primero
+                    tail_raw_mode ;;
+      [1-9])        [ "${key}0" -le 200 ] && TAIL_LINES="${key}0" ;;
+    esac
+    tail_cleanup
+    kill "$tail_pid" 2>/dev/null
+    wait "$tail_pid" 2>/dev/null
+    tail_screen </dev/null & tail_pid=$!
+    printf '\n  %s\n  ' "$L_TAIL_KEYS"
+  done
+}
+
 case "$MODE" in
   json) build_snapshot; emit_json; [ "$STATE" = ok ] ;;
   once) build_snapshot; emit_once ;;
   live) run_live ;;
+  tail) [ "$FILTER_ERR" = 1 ] && default_filters; tail_body last 0 ;;
+  *) if [ -t 0 ] && [ -t 1 ]; then run_menu
+     else default_filters; tail_body last 0; fi ;;
 esac
