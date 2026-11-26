@@ -87,6 +87,7 @@ if [ "${LANG_UI%%-*}" = "en" ]; then
   L_TAIL_NOFOLLOW="not following (not a terminal): showing what is there now"
   L_TAIL_HINT_STATIC="follow/filters"; L_TAIL_ASK="regex (empty = drop the custom one)"
   L_TAIL_KEYS="keys: e err · E err! · r requests · d decode · l load · f filter · p clean · 0 all · q quit"
+  L_TEMPS="temps"; L_EDGE="edge"; L_JUNCTION="junction"; L_GPUMEM="mem"; L_NO_TEMPS="no temp sensors"
   L_TITLE="strata-monitor · rustingstrata"
   L_FROZEN="FROZEN"; L_LIVE="LIVE"; L_STALE="STALE"
   L_VIEW_PANEL="panel"; L_VIEW_LOG="log"
@@ -116,6 +117,7 @@ else
   L_TAIL_NOFOLLOW="sin seguimiento (no es una terminal): muestro lo que hay ahora"
   L_TAIL_HINT_STATIC="seguimiento/filtros"; L_TAIL_ASK="regex (vacío = quitar el propio)"
   L_TAIL_KEYS="teclas: e err · E err! · r peticiones · d decode · l carga · f filtro · p limpio · 0 todo · q salir"
+  L_TEMPS="temps"; L_EDGE="edge"; L_JUNCTION="junction"; L_GPUMEM="mem"; L_NO_TEMPS="sin sensores"
   L_TITLE="strata-monitor · rustingstrata"
   L_FROZEN="CONGELADO"; L_LIVE="EN VIVO"; L_STALE="RANCIO"
   L_VIEW_PANEL="panel"; L_VIEW_LOG="log"
@@ -236,6 +238,32 @@ mem_proc_line() {
     "${PROC_PIDS// /,}"
 }
 
+# Partes de la GPU que haya: edge siempre, junction/mem si el driver las da.
+# junction (hotspot) es la que avisa de verdad en RDNA; mem es la de la memoria.
+gpu_parts() {
+  local out="" sep=""
+  [ -n "$GPU_EDGE" ] && { out="$(fmt_temp "$GPU_EDGE" "${GPU_EDGE_CRIT:-100}") $L_EDGE"; sep=" · "; }
+  [ -n "$GPU_JUNCTION" ] && { out+="$sep$(fmt_temp "$GPU_JUNCTION" "${GPU_JUNCTION_CRIT:-100}") $L_JUNCTION"; sep=" · "; }
+  [ -n "$GPU_MEM" ] && { out+="$sep$(fmt_temp "$GPU_MEM" "${GPU_MEM_CRIT:-100}") $L_GPUMEM"; }
+  printf '%s' "$out"
+}
+
+# Fila de temperaturas del panel.
+temps_line_panel() {
+  if [ -z "$CPU_TEMP$GPU_EDGE$GPU_JUNCTION$RAM_TEMP" ]; then
+    printf '  %s%s%s   %s\n' "$B" "$L_TEMPS" "$D" "$K$L_NO_TEMPS$D"
+    return 0
+  fi
+  printf '  %s%s%s   CPU %s   RAM %s%s\n' "$B" "$L_TEMPS" "$D" \
+    "$(fmt_temp "$CPU_TEMP" "${CPU_TEMP_CRIT:-95}")" \
+    "$(fmt_temp "$RAM_TEMP" "${RAM_TEMP_CRIT:-85}")" \
+    "$( [ "${RAM_DIMMS:-0}" -gt 0 ] && printf '   (%s DIMMs)' "$RAM_DIMMS" || printf '')"
+  local gpu; gpu=$(gpu_parts)
+  if [ -n "$gpu" ]; then
+    printf '            GPU %s\n' "$gpu"
+  fi
+}
+
 # bar <actual> <total> <ancho>
 bar() {
   awk -v a="${1:-0}" -v t="${2:-1}" -v w="${3:-24}" 'BEGIN {
@@ -287,6 +315,128 @@ collect_sys_mem() {
   ' /proc/meminfo)
   [ -n "$vals" ] || return 0
   read -r SYS_TOTAL SYS_USED SYS_AVAIL SYS_CACHE <<<"$vals"
+}
+
+# Temperaturas desde /sys, sin lm-sensors: el kernel ya expone lo que hace falta.
+#   CPU  -> coretemp "Package id 0" (Intel) o k10temp Tctl/Tdie (AMD);
+#           si no hay, la zona térmica x86_pkg_temp.
+#   GPU  -> amdgpu: edge, junction, mem (y sus criticas).
+#   RAM  -> spd5118 (DIMMs DDR5 con sensor): se informa el más caliente.
+# Los índices hwmonN cambian entre arranques, así que se busca por `name`.
+# En miligrados: se divide entre 1000 y se informa en °C enteros.
+_temp_c() {
+  local v
+  [ -r "$1" ] || return 0
+  v=$(cat "$1" 2>/dev/null) || return 0
+  case "$v" in ''|*[!0-9-]*) return 0 ;; esac
+  printf '%s' $(( v / 1000 ))
+}
+
+collect_temps() {
+  CPU_TEMP=""; CPU_TEMP_CRIT=""; CPU_TEMP_LABEL=""
+  GPU_EDGE=""; GPU_JUNCTION=""; GPU_MEM=""; GPU_EDGE_CRIT=""; GPU_JUNCTION_CRIT=""; GPU_MEM_CRIT=""
+  RAM_TEMP=""; RAM_TEMP_CRIT=""; RAM_DIMMS=0; TEMPS_SOURCE=""
+  local d name f lbl val hottest=""
+  for d in /sys/class/hwmon/hwmon*; do
+    [ -r "$d/name" ] || continue
+    name=$(cat "$d/name" 2>/dev/null)
+    case "$name" in
+      coretemp|k10temp|zenpower|cpu_thermal)
+        # Primero la etiqueta de paquete; si no, el primer sensor del chip.
+        for f in "$d"/temp*_input; do
+          [ -r "$f" ] || continue
+          lbl=$(cat "${f%_input}_label" 2>/dev/null)
+          case "$lbl" in
+            "Package id 0"|Tctl|Tdie|cpu-thermal|"CPU"|*) : ;;
+          esac
+          case "$lbl" in
+            "Package id 0"|Tctl|Tdie)
+              val=$(_temp_c "$f")
+              [ -n "$val" ] && { CPU_TEMP=$val; CPU_TEMP_CRIT=$(_temp_c "${f%_input}_crit")
+                                 CPU_TEMP_LABEL=$lbl; break; } ;;
+          esac
+        done
+        # coretemp/k10temp sin etiqueta conocida: el primer temp*_input sirve.
+        if [ -z "$CPU_TEMP" ]; then
+          for f in "$d"/temp*_input; do
+            val=$(_temp_c "$f")
+            [ -n "$val" ] || continue
+            CPU_TEMP=$val; CPU_TEMP_CRIT=$(_temp_c "${f%_input}_crit")
+            CPU_TEMP_LABEL=$(cat "${f%_input}_label" 2>/dev/null)
+            break
+          done
+        fi
+        ;;
+      amdgpu)
+        for f in "$d"/temp*_input; do
+          [ -r "$f" ] || continue
+          lbl=$(cat "${f%_input}_label" 2>/dev/null)
+          val=$(_temp_c "$f")
+          [ -n "$val" ] || continue
+          case "$lbl" in
+            edge)     GPU_EDGE=$val;     GPU_EDGE_CRIT=$(_temp_c "${f%_input}_crit") ;;
+            junction) GPU_JUNCTION=$val; GPU_JUNCTION_CRIT=$(_temp_c "${f%_input}_crit") ;;
+            mem)      GPU_MEM=$val;      GPU_MEM_CRIT=$(_temp_c "${f%_input}_crit") ;;
+            *)        [ -n "$GPU_EDGE" ] || { GPU_EDGE=$val; GPU_EDGE_CRIT=$(_temp_c "${f%_input}_crit"); } ;;
+          esac
+        done
+        ;;
+      spd5118|jc42|ee1004)
+        # Cada DIMM es un hwmon propio; nos quedamos con el más caliente.
+        for f in "$d"/temp1_input; do
+          val=$(_temp_c "$f")
+          [ -n "$val" ] || continue
+          RAM_DIMMS=$((RAM_DIMMS + 1))
+          if [ -z "$hottest" ] || [ "$val" -gt "$hottest" ]; then
+            hottest=$val; RAM_TEMP_CRIT=$(_temp_c "${f%_input}_crit")
+          fi
+        done
+        ;;
+    esac
+  done
+  # Sin sysfs para la GPU (tarjetas NVIDIA propietarias): un solo intento con
+  # nvidia-smi si está. Se pide la temperatura de la GPU entera; no hay junction
+  # ni mem equivalentes, así que solo se rellena edge.
+  if [ -z "$GPU_EDGE$GPU_JUNCTION$GPU_MEM" ] && have nvidia-smi; then
+    GPU_EDGE=$(nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null |
+      sed -n '1{s/[^0-9]*//g;p}')
+    case "$GPU_EDGE" in ''|*[!0-9]*) GPU_EDGE="" ;; esac
+    [ -n "$GPU_EDGE" ] && { GPU_EDGE_CRIT=95; TEMPS_SOURCE="nvidia-smi"; }
+  fi
+  # De dónde salió cada cosa, para el JSON.
+  if [ -n "$CPU_TEMP$GPU_EDGE$GPU_JUNCTION$GPU_MEM$RAM_TEMP" ]; then
+    TEMPS_SOURCE="${TEMPS_SOURCE:+$TEMPS_SOURCE,}sysfs"
+  fi
+  # Sin coretemp/k10temp: la zona térmica del paquete (menos fina, sirve).
+  if [ -z "$CPU_TEMP" ]; then
+    for f in /sys/class/thermal/thermal_zone*/type; do
+      [ -r "$f" ] || continue
+      case "$(cat "$f" 2>/dev/null)" in
+        x86_pkg_temp|cpu-thermal|soc-thermal)
+          CPU_TEMP=$(_temp_c "${f%type}temp"); CPU_TEMP_LABEL=$(cat "$f"); break ;;
+      esac
+    done
+  fi
+  RAM_TEMP=${hottest:-}
+}
+
+# Color de una temperatura según umbrales: verde, amarillo (aviso), rojo (crítico).
+# Los críticos salen del kernel cuando existen; si no, un valor prudente.
+temp_color() {
+  local v="${1:-}" warn="${2:-85}" crit="${3:-100}"
+  [ -n "$v" ] || { printf '%s' ""; return; }
+  if [ -n "$crit" ] && [ "$v" -ge "$crit" ]; then printf '%s' "$R"
+  elif [ "$v" -ge "$warn" ]; then printf '%s' "$Y"
+  else printf '%s' "$G"; fi
+}
+
+# fmt_temp <valor> <crit> -> "62°C" coloreado (o "-" si no hay sensor).
+fmt_temp() {
+  local v="${1:-}" crit="${2:-}" warn
+  [ -n "$v" ] || { printf '%s' "-"; return; }
+  # Aviso ~10 °C por debajo del crítico del kernel, o 80 si no hay dato.
+  if [ -n "$crit" ]; then warn=$(( crit - 10 )); else warn=80; fi
+  printf '%s%s°C%s' "$(temp_color "$v" "$warn" "$crit")" "$v" "$D"
 }
 
 # PIDs del servidor: primero el proceso exacto (pgrep -x), luego coincidencia laxa.
@@ -405,6 +555,7 @@ build_snapshot() {
   collect_sys_mem
   collect_proc
   collect_model
+  collect_temps
 
   EXP_PCT=""
   if [ -n "$M_EH" ] && [ -n "$M_EM" ]; then
@@ -445,6 +596,12 @@ emit_json() {
   printf '"proc_threads":%s,"proc_stage":"%s","proc_pids":"%s",' \
     "$(n "$PROC_THREADS")" "${PROC_STAGE:-}" "${PROC_PIDS:-}"
   printf '"model":"%s","model_file":"%s",' "$MODEL" "$MODEL_FILE"
+  printf '"cpu_temp_c":%s,"cpu_temp_crit_c":%s,"temps_source":"%s",' \
+    "$(n "$CPU_TEMP")" "$(n "$CPU_TEMP_CRIT")" "${TEMPS_SOURCE:-}"
+  printf '"gpu_edge_c":%s,"gpu_edge_crit_c":%s,"gpu_junction_c":%s,"gpu_junction_crit_c":%s,' \
+    "$(n "$GPU_EDGE")" "$(n "$GPU_EDGE_CRIT")" "$(n "$GPU_JUNCTION")" "$(n "$GPU_JUNCTION_CRIT")"
+  printf '"gpu_mem_c":%s,"gpu_mem_crit_c":%s,"ram_temp_c":%s,"ram_temp_crit_c":%s,"ram_dimms":%s,' \
+    "$(n "$GPU_MEM")" "$(n "$GPU_MEM_CRIT")" "$(n "$RAM_TEMP")" "$(n "$RAM_TEMP_CRIT")" "$(n "$RAM_DIMMS")"
   printf '"expert_hits_total":%s,"expert_misses_total":%s,"cpu_expert_pct":%s,' \
     "$(n "$M_EH")" "$(n "$M_EM")" "$(n "$EXP_PCT")"
   printf '"decode_tok_s":%s,"url":"%s","log":"%s"}\n' "$tps" "$URL" "$LOG_FILE"
@@ -481,6 +638,11 @@ emit_once() {
     printf '%-11s -\n' "RAM:"
   fi
   mem_proc_line
+  printf '%-11s CPU %s  RAM %s%s\n' "temps:" \
+    "$(fmt_temp "$CPU_TEMP" "${CPU_TEMP_CRIT:-95}")" \
+    "$(fmt_temp "$RAM_TEMP" "${RAM_TEMP_CRIT:-85}")" \
+    "$( [ "${RAM_DIMMS:-0}" -gt 0 ] && printf ' (%s DIMMs)' "$RAM_DIMMS" || printf '')"
+  _gpu=$(gpu_parts); [ -n "$_gpu" ] && printf '%-11s GPU %s\n' "" "$_gpu"
   if [ "${LANG_UI%%-*}" = "en" ]; then
     printf '%-11s GPU=%s CPU=%s%s\n' "$l_exp:" "$(fmt_n "${M_EH:-0}")" "$(fmt_n "${M_EM:-0}")" \
       "${EXP_PCT:+ (${EXP_PCT}% on CPU)}"
@@ -526,6 +688,7 @@ panel_body() {
     printf '  %sRAM%s      -\n' "$B" "$D"
   fi
   mem_proc_line
+  temps_line_panel
   if [ -n "$EXP_PCT" ]; then
     printf "  %s%s%s $L_EXP_ON  (GPU=%s  CPU=%s)\\n" "$B" "$L_CPU_EXP" "$D" "$EXP_PCT" \
       "$(fmt_n "${M_EH:-0}")" "$(fmt_n "${M_EM:-0}")"

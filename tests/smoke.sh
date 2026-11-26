@@ -110,6 +110,9 @@ check "--json trae ram_used_bytes y available" "printf '%s' \"\$J\" | python3 -c
 check "--once lee el modelo del log" "case \"\$GOOD\" in *smoke-model*) true ;; *) false ;; esac"
 check "--json trae model=smoke-model" "printf '%s' \"\$J\" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)[\"model\"]==\"smoke-model\" else 1)'"
 check "--json trae la clave model_file" "printf '%s' \"\$J\" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if \"model_file\" in d else 1)'"
+check "--json trae las claves de temperatura" \
+  "printf '%s' \"\$J_GOOD\" | python3 -c 'import json,sys; d=json.load(sys.stdin); need={\"cpu_temp_c\",\"gpu_edge_c\",\"gpu_junction_c\",\"gpu_mem_c\",\"ram_temp_c\",\"temps_source\"}; sys.exit(0 if need <= set(d) else 1)'"
+check "--once muestra la línea de temperaturas" "case \"\$GOOD\" in *temps:*) true ;; *) false ;; esac"
 check "--json null si el proceso no existe" "printf '%s' \"\$J_GOOD\" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d[\"proc_rss_bytes\"] is None and d[\"proc_pids\"]==\"\" else 1)'"
 EN=$("$BIN" --once --url "$URL" --lang en --no-color 2>&1)
 check "--lang en llama model al modelo" "printf '%s' \"\$EN\" | grep -q 'model: *smoke-model'"

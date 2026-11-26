@@ -19,6 +19,7 @@ simulated.*
 | `model` | `serve.log` → `loaded X` / `model=X`, else the process' `--model` | Alias of the model being served, plus its GGUF file name when they differ. Shown in the header (both views) and as its own row |
 | `uptime` | `strata_uptime_seconds` | Time since the server started |
 | `RAM` + bar | `/proc/meminfo` | Host memory in use / total (`MemTotal - MemAvailable`) |
+| `temps` | `/sys/class/hwmon`, `/sys/class/thermal` | CPU package, GPU edge/junction/mem and the hottest DIMM |
 | `rustingstrata` | `/proc/PID/status` | Server RSS, split into own pages and mmap (model) |
 | speed + sparkline | `serve.log` → `decode: N tok/s` | Decode throughput, last N samples |
 | `VRAM` + bar | `strata_vram_used_bytes` / `..._total_bytes` | Device memory in use |
@@ -162,9 +163,16 @@ if the default path does not exist.
 
 - Throughput is read from the server's log, so it reflects only lines written
   since the process started. Rotating the log mid-run leaves a gap.
-- The panel reports what the server exposes. There is no GPU temperature or
-  host CPU usage here; use `radeontop` or `nvidia-smi` alongside it.
-- `--json` values are `null` when the corresponding metric is unavailable.
+- Temperatures are read straight from `/sys` (no `lm-sensors` needed) and are
+  coloured green/yellow/red at ten degrees below and at the kernel's own
+  critical point: CPU from `coretemp`/`k10temp` (package, not per core), GPU
+  from `amdgpu` (`edge`, `junction`, `mem` — the hotspot is the one that warns
+  in RDNA), RAM from the DDR5 DIMM sensors (`spd5118`), reporting the hottest
+  module. Cards that expose nothing under `/sys` get one `nvidia-smi` query if
+  that tool exists; that path has not been exercised on NVIDIA hardware.
+- `--json` values are `null` when the corresponding metric is unavailable
+  (including every temperature on a machine with no readable sensors);
+  `temps_source` says where they came from.
 - The model is read from the log (`loaded …` on start, or `model=…` on every
   request) and falls back to the server process' `--model` argument, so the
   header keeps naming it even if the log is rotated or unreadable. `--json`
