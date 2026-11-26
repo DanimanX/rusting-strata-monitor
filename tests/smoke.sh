@@ -109,6 +109,7 @@ check "--json trae ram_total_bytes > 0" "printf '%s' \"\$J\" | python3 -c 'impor
 check "--json trae ram_used_bytes y available" "printf '%s' \"\$J\" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d[\"ram_used_bytes\"] is not None and d[\"ram_available_bytes\"] is not None else 1)'"
 check "--once lee el modelo del log" "case \"\$GOOD\" in *smoke-model*) true ;; *) false ;; esac"
 check "--json trae model=smoke-model" "printf '%s' \"\$J\" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)[\"model\"]==\"smoke-model\" else 1)'"
+check "--json trae la clave model_file" "printf '%s' \"\$J\" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if \"model_file\" in d else 1)'"
 check "--json null si el proceso no existe" "printf '%s' \"\$J_GOOD\" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d[\"proc_rss_bytes\"] is None and d[\"proc_pids\"]==\"\" else 1)'"
 EN=$("$BIN" --once --url "$URL" --lang en --no-color 2>&1)
 check "--lang en llama model al modelo" "printf '%s' \"\$EN\" | grep -q 'model: *smoke-model'"
@@ -146,7 +147,7 @@ if python3 -c 'import pty' 2>/dev/null; then
   # -u: sin él, el heredoc del script traga la entrada estándar y algunas
   # pruebas se quedan esperando una tecla que nunca llega.
   TUI=$(python3 -u "$ROOT/tests/tui_pty.py" "$BIN" /tmp/_smoke_tui.log 2>/dev/null </dev/null)
-  for c in "arranca en el panel" "s congela" "ayuda con la Sigma" "abre el log" "aparece sola" "Tab vuelve al panel" "Ctrl-C no mata" "q sale con 0" "se despide"; do
+  for c in "arranca en el panel" "el modelo en uso sale en la cabecera" "s congela" "ayuda con la Sigma" "abre el log" "aparece sola" "Tab vuelve al panel" "Ctrl-C no mata" "q sale con 0" "se despide"; do
     check "TUI: $c" "printf '%s' \"\$TUI\" | grep -q '^ok .*$c'"
   done
 fi

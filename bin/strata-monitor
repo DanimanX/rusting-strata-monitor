@@ -341,7 +341,7 @@ EOF
 # Modelo en uso. El log es la fuente buena: "loaded qwen3.6-35b-a3b" al cargar y
 # "model=X" en cada línea request/done. Si el log no está, se deduce del proceso.
 collect_model() {
-  MODEL=""
+  MODEL=""; MODEL_FILE=""
   if [ -r "$LOG_FILE" ]; then
     MODEL=$(grep -aE '\] loaded |\] loading |model=' "$LOG_FILE" 2>/dev/null | tail -n 1 |
       sed -n -e 's/.*\] loaded \([^ ,]*\).*/\1/p' \
@@ -349,12 +349,26 @@ collect_model() {
              -e 's/.*model=\([^ ,]*\).*/\1/p')
     MODEL=${MODEL##*/}
   fi
-  if [ -z "$MODEL" ] && [ -n "$PROC_PIDS" ]; then
-    MODEL=$(tr '\0' '\n' 2>/dev/null < "/proc/${PROC_PIDS%% *}/cmdline" |
-      awk '/^--alias$/ { a = 1; next } a { print; exit }
-           /^--model$/ { m = 1; next }
-           m { print; exit }')
-    MODEL=${MODEL##*/}; MODEL=${MODEL%.gguf}
+  if [ -n "$PROC_PIDS" ]; then
+    # Nombre real del fichero servido (--model ...gguf), sin ruta ni extensión.
+    MODEL_FILE=$(tr '\0' '\n' 2>/dev/null < "/proc/${PROC_PIDS%% *}/cmdline" |
+      awk '/^--model$/ { m = 1; next } m { print; exit }')
+    MODEL_FILE=${MODEL_FILE##*/}; MODEL_FILE=${MODEL_FILE%.gguf}
+    if [ -z "$MODEL" ]; then
+      MODEL=$(tr '\0' '\n' 2>/dev/null < "/proc/${PROC_PIDS%% *}/cmdline" |
+        awk '/^--alias$/ { a = 1; next } a { print; exit }')
+      MODEL=${MODEL##*/}
+      [ -n "$MODEL" ] || MODEL="$MODEL_FILE"
+    fi
+  fi
+  [ "$MODEL_FILE" = "$MODEL" ] && MODEL_FILE=""
+}
+
+# Etiqueta del modelo para cabeceras: alias y, si difiere, el fichero GGUF.
+model_label() {
+  if [ -z "${MODEL:-}" ]; then printf '%s' "-"
+  elif [ -n "${MODEL_FILE:-}" ]; then printf '%s (%s)' "$MODEL" "$MODEL_FILE"
+  else printf '%s' "$MODEL"
   fi
 }
 
@@ -430,7 +444,7 @@ emit_json() {
     "$(n "$PROC_RSS")" "$(n "$PROC_ANON")" "$(n "$PROC_FILE")" "$(n "$PROC_CPU")"
   printf '"proc_threads":%s,"proc_stage":"%s","proc_pids":"%s",' \
     "$(n "$PROC_THREADS")" "${PROC_STAGE:-}" "${PROC_PIDS:-}"
-  printf '"model":"%s",' "$MODEL"
+  printf '"model":"%s","model_file":"%s",' "$MODEL" "$MODEL_FILE"
   printf '"expert_hits_total":%s,"expert_misses_total":%s,"cpu_expert_pct":%s,' \
     "$(n "$M_EH")" "$(n "$M_EM")" "$(n "$EXP_PCT")"
   printf '"decode_tok_s":%s,"url":"%s","log":"%s"}\n' "$tps" "$URL" "$LOG_FILE"
@@ -452,7 +466,7 @@ emit_once() {
     return 1
   fi
   printf 'url:        %s\n' "$URL"
-  printf '%-11s %s\n' "$( [ "${LANG_UI%%-*}" = en ] && echo model || echo modelo):" "${MODEL:--}"
+  printf '%-11s %s\n' "$( [ "${LANG_UI%%-*}" = en ] && echo model || echo modelo):" "$(model_label)"
   printf '%-11s %s   (status=%s slots=%s busy=%s waiting=%s)\n' "$l_state:" \
     "$STATE" "${H_STATUS:-?}" "${M_SLOTS:-${H_SLOTS:-?}}" "${M_BUSY:-0}" "${M_WAIT:-${H_WAITING:-0}}"
   printf '%-11s %s\n' "uptime:" "$(fmt_uptime "${M_UP_S:-0}")"
@@ -479,8 +493,6 @@ emit_once() {
 }
 
 # ---------- panel en vivo ----------
-header() { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "strata-monitor · $URL"; }
-
 clear_screen() { if [ -t 1 ]; then printf '\033[H\033[2J'; fi; }
 
 panel_body() {
@@ -498,7 +510,7 @@ panel_body() {
   printf '\n  %s%s%s   %s%s%s   status=%s  slots=%s  busy=%s  waiting=%s\n' \
     "$B" "$L_STATE" "$D" "$st_color" "$STATE" "$D" "${H_STATUS:-?}" \
     "${M_SLOTS:-${H_SLOTS:-?}}" "${M_BUSY:-0}" "${M_WAIT:-${H_WAITING:-0}}"
-  printf '  %s%s%s   %s\n' "$B" "$L_MODEL" "$D" "${MODEL:--}"
+  printf '  %s%s%s   %s\n' "$B" "$L_MODEL" "$D" "$(model_label)"
   printf '  %suptime%s   %s%s\n' "$B" "$D" "$(fmt_uptime "${M_UP_S:-0}")" \
     "${PROC_CPU:+   CPU ${PROC_CPU}%  ${L_THREADS} ${PROC_THREADS}}"
   printf '\n  %sVRAM%s     %s  %s\n' "$B" "$D" "$(bar "$vram_pct" 100 24)" \
@@ -648,8 +660,6 @@ tail_body() {
 # Solo pinta la cola: el seguimiento lo arranca el motor del TUI (tui_loop), para
 # que sea uno solo y no luche con el redibujado.
 tail_screen() {
-  clear_screen
-  header
   tail_body last 0
 }
 
@@ -668,7 +678,24 @@ HIST=()             # muestras de tok/s para el sparkline (sobreviven al cambio 
 
 # Cabecera del TUI: título, vista actual, estado de la muestra y qué se ve.
 header() {
-  printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "strata-monitor · $URL"
+  # Cabecera: sello, título+URL y el modelo en uso. Si el modelo no cabe en el
+  # ancho del terminal, baja a su propia línea en vez de romper la cabecera.
+  local ts title line cols=0
+  ts=$(date '+%Y-%m-%d %H:%M:%S')
+  title="strata-monitor · $URL"
+  # Solo hay ancho fiable si la salida es un terminal; si no (cron, pipe,
+  # grabación del GIF) se usa una sola línea, sin partir la cabecera.
+  [ -t 1 ] && cols=$(tput cols 2>/dev/null || echo 0)
+  if [ -n "${MODEL:-}" ]; then
+    line="$ts  $title · ${L_MODEL}: $MODEL"
+    if [ "$cols" -gt 20 ] 2>/dev/null && [ "${#line}" -gt "$cols" ]; then
+      printf '%s  %s\n  %s%s:%s %s\n' "$ts" "$title" "$B" "$L_MODEL" "$D" "$MODEL"
+    else
+      printf '%s\n' "$line"
+    fi
+  else
+    printf '%s  %s\n' "$ts" "$title"
+  fi
   local badge="${L_LIVE}" bc="$G"
   if [ "$FROZEN" = 1 ]; then badge="${L_FROZEN}"; bc="$Y"
   elif [ "${STATE:-}" = unreachable ]; then badge="${L_STALE}"; bc="$R"
@@ -785,6 +812,7 @@ tui_loop() {
   trap '' INT                                   # Ctrl-C = repinta, no salir
   trap 'tui_cleanup; printf "\n"; exit 0' TERM EXIT
   tui_set_raw
+  [ -n "${MODEL:-}" ] || build_snapshot      # modelo y estado para la cabecera
   while :; do
     if [ "$HELP_SHOWN" = 1 ] && [ "$screen" != help ]; then
       screen=help; clear_screen; help_body   # tapa la vista

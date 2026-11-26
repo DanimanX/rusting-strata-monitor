@@ -16,7 +16,7 @@ simulated.*
 | Field | Source | Meaning |
 |---|---|---|
 | `state` | `GET /health` | `ok` · `loading` · `degraded` · `unreachable` |
-| `model` | `serve.log` → `loaded X` / `model=X` | Alias of the model being served |
+| `model` | `serve.log` → `loaded X` / `model=X`, else the process' `--model` | Alias of the model being served, plus its GGUF file name when they differ. Shown in the header (both views) and as its own row |
 | `uptime` | `strata_uptime_seconds` | Time since the server started |
 | `RAM` + bar | `/proc/meminfo` | Host memory in use / total (`MemTotal - MemAvailable`) |
 | `rustingstrata` | `/proc/PID/status` | Server RSS, split into own pages and mmap (model) |
@@ -165,6 +165,10 @@ if the default path does not exist.
 - The panel reports what the server exposes. There is no GPU temperature or
   host CPU usage here; use `radeontop` or `nvidia-smi` alongside it.
 - `--json` values are `null` when the corresponding metric is unavailable.
+- The model is read from the log (`loaded …` on start, or `model=…` on every
+  request) and falls back to the server process' `--model` argument, so the
+  header keeps naming it even if the log is rotated or unreadable. `--json`
+  exposes both `model` (alias) and `model_file` (GGUF basename).
 - `RAM` is host memory: `used` means `MemTotal - MemAvailable`. The server's RSS
   is shown split into own pages (`RssAnon`) and mmap (`RssFile`, mostly the
   weights) — the latter also shows up as page cache, not as "used" memory.
