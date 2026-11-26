@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+# strata-monitor — panel de monitorización para un servidor `rustingstrata serve`.
+#
+# Fuentes:
+#   GET /health        -> slots, status, waiting
+#   GET /metrics       -> Prometheus (contadores, VRAM, expertos, uptime)
+#   ~/.local/state/rustingstrata/serve.log -> líneas "decode: N tok/s, M tok"
+#
+# Uso:
+#   strata-monitor                 # panel en vivo (refresco 2 s, Ctrl-C para salir)
+#   strata-monitor --once          # una sola captura y sale (para cron/scripts)
+#   strata-monitor --json          # una sola captura en JSON (jq-friendly)
+#   strata-monitor --interval 5    # refresco del panel en segundos
+#   strata-monitor --url URL       # otro servidor (def. http://127.0.0.1:8080)
+#   strata-monitor --log PATH      # otro fichero de log
+#   strata-monitor --no-color      # sin secuencias ANSI
+#   strata-monitor --lang en       # etiquetas en inglés (es por defecto)
+#
+# Entorno: STRATA_URL, STRATA_INTERVAL, STRATA_LOG, STRATA_SPARK (puntos del gráfico),
+#          STRATA_LANG (es|en)
+#
+# Salida: 0 si el servidor está sano; 1 si no responde o no está sano.
+# Estados: ok | loading | degraded | unreachable
+
+set -u
+set -o pipefail
+
+URL="${STRATA_URL:-http://127.0.0.1:8080}"
+INTERVAL="${STRATA_INTERVAL:-2}"
+LOG_FILE="${STRATA_LOG:-$HOME/.local/state/rustingstrata/serve.log}"
+SPARK="${STRATA_SPARK:-40}"
+CURL_TIMEOUT=5
+COLOR=auto
+LANG_UI="${STRATA_LANG:-es}"    # es | en
+
+MODE=live
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --once)     MODE=once ;;
+    --json)     MODE=json ;;
+    --interval) INTERVAL="${2:?falta valor para --interval}"; shift ;;
+    --url)      URL="${2:?falta valor para --url}"; shift ;;
+    --log)      LOG_FILE="${2:?falta valor para --log}"; shift ;;
+    --no-color) COLOR=never ;;
+    --lang)     LANG_UI="${2:?falta valor para --lang}"; shift ;;
+    -h|--help)  sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "strata-monitor: opción desconocida: $1 (usa --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+URL="${URL%/}"
+
+# ---------- etiquetas (es | en) ----------
+if [ "${LANG_UI%%-*}" = "en" ]; then
+  L_STATE="state"; L_STATE_W="status"; L_SPEED="speed"; L_CPU_EXP="experts"
+  L_EXP_ON="%s%% on CPU"; L_REQ="requests"; L_NORESP="NO RESPONSE"
+  L_DOWN="is not answering /health"; L_RUNNING="is it running?"
+  L_QUIT="Ctrl-C to quit"; L_REFRESH="refresh"
+else
+  L_STATE="estado"; L_STATE_W="status"; L_SPEED="velocidad"; L_CPU_EXP="expertos"
+  L_EXP_ON="%s%% en CPU"; L_REQ="peticiones"; L_NORESP="SIN RESPUESTA"
+  L_DOWN="no contesta /health"; L_RUNNING="¿está corriendo?"
+  L_QUIT="Ctrl-C para salir"; L_REFRESH="refresco"
+fi
+
+# ---------- utilidades ----------
+have() { command -v "$1" >/dev/null 2>&1; }
+if have curl; then FETCH="curl -s -m $CURL_TIMEOUT"
+elif have wget; then FETCH="wget -q -T $CURL_TIMEOUT -O -"
+else echo "strata-monitor: hace falta curl o wget" >&2; exit 2; fi
+
+# Colores solo si hay terminal (o si se fuerza). --no-color los apaga.
+if [ "$COLOR" = never ] || [ ! -t 1 ] || [ -n "${NO_COLOR:-}" ]; then
+  B=""; R=""; G=""; Y=""; D=""
+else
+  B=$'\033[1m'; R=$'\033[31m'; G=$'\033[32m'; Y=$'\033[33m'; D=$'\033[0m'
+fi
+
+# Valor numérico de /metrics: metric_get <texto> <nombre>
+metric_get() { printf '%s\n' "$1" | awk -v k="$2" '$1 == k { print $2; found=1; exit } END { if (!found) print "" }'; }
+
+# Campo plano {"clave":valor} sin jq: primero cadena, luego número.
+json_field() {
+  local s
+  s=$(printf '%s\n' "$1" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n1)
+  if [ -n "$s" ]; then printf '%s' "$s"; return; fi
+  printf '%s\n' "$1" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\(-\{0,1\}[0-9.]*\)[,}].*/\1/p" | head -n1
+}
+
+fmt_mem() {
+  awk -v u="${1:-0}" -v t="${2:-0}" 'BEGIN {
+    if (t + 0 <= 0) { print "-"; exit }
+    gb = 1024.0 * 1024 * 1024
+    printf "%.1f / %.1f GiB (%.0f%%)", u / gb, t / gb, (u * 100.0) / t
+  }'
+}
+
+fmt_n() {
+  awk -v v="${1:-0}" 'BEGIN {
+    if (v == "") { print "-"; exit }
+    if (v >= 1e9)      printf "%.2fG", v / 1e9
+    else if (v >= 1e6) printf "%.2fM", v / 1e6
+    else if (v >= 1e3) printf "%.1fk", v / 1e3
+    else               printf "%d", v
+  }'
+}
+
+fmt_uptime() {
+  awk -v s="${1:-0}" 'BEGIN {
+    s = int(s)
+    d = int(s / 86400); s -= d * 86400
+    h = int(s / 3600);  s -= h * 3600
+    m = int(s / 60);    s -= m * 60
+    if (d > 0)      printf "%dd %02dh %02dm", d, h, m
+    else if (h > 0) printf "%dh %02dm %02ds", h, m, s
+    else            printf "%dm %02ds", m, s
+  }'
+}
+
+# bar <actual> <total> <ancho>
+bar() {
+  awk -v a="${1:-0}" -v t="${2:-1}" -v w="${3:-24}" 'BEGIN {
+    if (t + 0 <= 0) { printf "%*s", w, ""; exit }
+    f = a / t; if (f > 1) f = 1; if (f < 0) f = 0
+    n = int(f * w + 0.5)
+    s = ""; for (i = 0; i < n; i++) s = s "█"; for (i = n; i < w; i++) s = s "░"
+    printf "%s", s
+  }'
+}
+
+# Sparkline: entrada = un valor por línea, salida = una sola línea de bloques.
+spark() {
+  awk 'BEGIN { n = 0; blocks = "▁▂▃▄▅▆▇█"; nb = 8 }
+       NF { n++; v[n] = $1 }
+       END {
+         if (n == 0) { print "-"; exit }
+         mn = v[1]; mx = v[1]
+         for (i = 2; i <= n; i++) { if (v[i] < mn) mn = v[i]; if (v[i] > mx) mx = v[i] }
+         out = ""
+         for (i = 1; i <= n; i++) {
+           if (mx == mn) { out = out "▅"; continue }
+           idx = int((v[i] - mn) / (mx - mn) * (nb - 1) + 0.5) + 1
+           out = out substr(blocks, idx, 1)
+         }
+         print out
+       }'
+}
+
+# Velocidad de decode más reciente del log (número o vacío)
+cur_toks() {
+  [ -r "$LOG_FILE" ] || return 0
+  tail -n 400 "$LOG_FILE" 2>/dev/null | grep -E 'decode:.*tok/s' | tail -n1 |
+    sed -n 's/.*decode: \([0-9.]*\) tok\/s.*/\1/p'
+}
+
+# ---------- captura ----------
+build_snapshot() {
+  local health metrics ok=0
+  health=$($FETCH "$URL/health" 2>/dev/null) || true
+  metrics=$($FETCH "$URL/metrics" 2>/dev/null) || true
+  [ -n "$health" ] && ok=1
+  OK=$ok
+  HEALTH=$health
+  METRICS=$metrics
+
+  H_STATUS=$(json_field "$HEALTH" status)
+  H_SLOTS=$(json_field "$HEALTH" slots)
+  H_WAITING=$(json_field "$HEALTH" waiting)
+
+  M_UP=$(metric_get "$METRICS" strata_up)
+  M_BUSY=$(metric_get "$METRICS" strata_busy)
+  M_WAIT=$(metric_get "$METRICS" strata_waiting)
+  M_SLOTS=$(metric_get "$METRICS" strata_slots)
+  M_UP_S=$(metric_get "$METRICS" strata_uptime_seconds)
+  M_REQ=$(metric_get "$METRICS" strata_requests_total)
+  M_PT=$(metric_get "$METRICS" strata_prompt_tokens_total)
+  M_CT=$(metric_get "$METRICS" strata_cached_prompt_tokens_total)
+  M_OT=$(metric_get "$METRICS" strata_completion_tokens_total)
+  M_VU=$(metric_get "$METRICS" strata_vram_used_bytes)
+  M_VT=$(metric_get "$METRICS" strata_vram_total_bytes)
+  M_RC=$(metric_get "$METRICS" strata_ram_cap_bytes)
+  M_EH=$(metric_get "$METRICS" strata_expert_hits_total)
+  M_EM=$(metric_get "$METRICS" strata_expert_misses_total)
+
+  CUR_TPS=$(cur_toks)
+
+  EXP_PCT=""
+  if [ -n "$M_EH" ] && [ -n "$M_EM" ]; then
+    EXP_PCT=$(awk -v h="$M_EH" -v m="$M_EM" 'BEGIN { t = h + m; if (t > 0) printf "%.1f", m * 100.0 / t }')
+  fi
+
+  # `busy` NO es un fallo: con slots=1 y una generación en curso es lo normal.
+  # Solo degradamos si el servidor contesta y dice no estar disponible.
+  if [ "$OK" != "1" ]; then
+    STATE=unreachable
+  elif [ "$H_STATUS" = "ok" ] || [ "$H_STATUS" = "idle" ] || [ "$H_STATUS" = "ready" ] \
+       || { [ -z "$H_STATUS" ] && [ "$M_UP" = "1" ]; }; then
+    STATE=ok
+  elif [ "$M_UP" = "0" ]; then
+    STATE=loading
+  else
+    STATE=degraded
+  fi
+}
+
+# ---------- --json ----------
+emit_json() {
+  n() { local v="${1:-}"; case "$v" in ''|*[!0-9.-]*) echo null ;; *) echo "$v" ;; esac; }
+  local tps; tps=$(n "$CUR_TPS")
+  printf '{"state":"%s","http_ok":%s,"status":"%s","slots":%s,"waiting":%s,"busy":%s,' \
+    "$STATE" "$([ "$OK" = 1 ] && echo true || echo false)" "${H_STATUS:-}" \
+    "$(n "${M_SLOTS:-$H_SLOTS}")" "$(n "${M_WAIT:-$H_WAITING}")" "$(n "$M_BUSY")"
+  printf '"uptime_seconds":%s,"requests_total":%s,"prompt_tokens_total":%s,' \
+    "$(n "$M_UP_S")" "$(n "$M_REQ")" "$(n "$M_PT")"
+  printf '"cached_prompt_tokens_total":%s,"completion_tokens_total":%s,' \
+    "$(n "$M_CT")" "$(n "$M_OT")"
+  printf '"vram_used_bytes":%s,"vram_total_bytes":%s,"ram_cap_bytes":%s,' \
+    "$(n "$M_VU")" "$(n "$M_VT")" "$(n "$M_RC")"
+  printf '"expert_hits_total":%s,"expert_misses_total":%s,"cpu_expert_pct":%s,' \
+    "$(n "$M_EH")" "$(n "$M_EM")" "$(n "$EXP_PCT")"
+  printf '"decode_tok_s":%s,"url":"%s","log":"%s"}\n' "$tps" "$URL" "$LOG_FILE"
+}
+
+# ---------- --once ----------
+emit_once() {
+  local l_state l_req l_exp l_noresp l_down l_running
+  if [ "${LANG_UI%%-*}" = "en" ]; then
+    l_state="state"; l_req="requests"; l_exp="experts"
+    l_noresp="no response from"; l_down="unreachable"; l_running="is it running?"
+  else
+    l_state="estado"; l_req="peticiones"; l_exp="expertos"
+    l_noresp="sin respuesta de"; l_down="unreachable"; l_running="¿está corriendo?"
+  fi
+  if [ "$STATE" = unreachable ]; then
+    echo "strata-monitor: $l_noresp $URL/health" >&2
+    printf '%-11s %s\n' "$l_state:" "$l_down"
+    return 1
+  fi
+  printf 'url:        %s\n' "$URL"
+  printf '%-11s %s   (status=%s slots=%s busy=%s waiting=%s)\n' "$l_state:" \
+    "$STATE" "${H_STATUS:-?}" "${M_SLOTS:-${H_SLOTS:-?}}" "${M_BUSY:-0}" "${M_WAIT:-${H_WAITING:-0}}"
+  printf '%-11s %s\n' "uptime:" "$(fmt_uptime "${M_UP_S:-0}")"
+  printf '%-11s %s  prompt=%s (cache %s)  completion=%s\n' "$l_req:" \
+    "${M_REQ:-0}" "$(fmt_n "${M_PT:-0}")" "$(fmt_n "${M_CT:-0}")" "$(fmt_n "${M_OT:-0}")"
+  printf '%-11s %s\n' "VRAM:" "$(fmt_mem "${M_VU:-0}" "${M_VT:-0}")"
+  if [ "${LANG_UI%%-*}" = "en" ]; then
+    printf '%-11s GPU=%s CPU=%s%s\n' "$l_exp:" "$(fmt_n "${M_EH:-0}")" "$(fmt_n "${M_EM:-0}")" \
+      "${EXP_PCT:+ (${EXP_PCT}% on CPU)}"
+  else
+    printf '%-11s GPU=%s CPU=%s%s\n' "$l_exp:" "$(fmt_n "${M_EH:-0}")" "$(fmt_n "${M_EM:-0}")" \
+      "${EXP_PCT:+ (${EXP_PCT}% en CPU)}"
+  fi
+  printf '%-11s %s tok/s\n' "decode:" "${CUR_TPS:---}"
+  [ "$STATE" = ok ]
+}
+
+# ---------- panel en vivo ----------
+header() { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "strata-monitor · $URL"; }
+
+clear_screen() { if [ -t 1 ]; then printf '\033[H\033[2J'; fi; }
+
+panel_body() {
+  if [ "$STATE" = unreachable ]; then
+    printf '\n  %s%s%s  %s %s\n' "$R" "$L_NORESP" "$D" "$URL" "$L_DOWN"
+    printf '  %s  ps aux | grep rustingstrata\n\n' "$L_RUNNING"
+    return
+  fi
+  local vram_pct=0 st_color="$G"
+  if [ -n "$M_VU" ] && [ -n "$M_VT" ] && [ "${M_VT:-0}" -gt 0 ] 2>/dev/null; then
+    vram_pct=$(awk -v u="$M_VU" -v t="$M_VT" 'BEGIN { printf "%.0f", u * 100 / t }')
+  fi
+  [ "$STATE" = ok ] || st_color="$Y"
+
+  printf '\n  %s%s%s   %s%s%s   status=%s  slots=%s  busy=%s  waiting=%s\n' \
+    "$B" "$L_STATE" "$D" "$st_color" "$STATE" "$D" "${H_STATUS:-?}" \
+    "${M_SLOTS:-${H_SLOTS:-?}}" "${M_BUSY:-0}" "${M_WAIT:-${H_WAITING:-0}}"
+  printf '  %suptime%s   %s\n' "$B" "$D" "$(fmt_uptime "${M_UP_S:-0}")"
+  printf '\n  %sVRAM%s     %s  %s\n' "$B" "$D" "$(bar "$vram_pct" 100 24)" \
+    "$(fmt_mem "${M_VU:-0}" "${M_VT:-0}")"
+  if [ -n "$EXP_PCT" ]; then
+    printf "  %s%s%s $L_EXP_ON  (GPU=%s  CPU=%s)\\n" "$B" "$L_CPU_EXP" "$D" "$EXP_PCT" \
+      "$(fmt_n "${M_EH:-0}")" "$(fmt_n "${M_EM:-0}")"
+  fi
+  printf '\n  %s%s%s %s   prompt=%s (cache %s)   completion=%s\n' \
+    "$B" "$L_REQ" "$D" "${M_REQ:-0}" "$(fmt_n "${M_PT:-0}")" "$(fmt_n "${M_CT:-0}")" "$(fmt_n "${M_OT:-0}")"
+  printf '\n  %s%s%s · %s %ss\n' "$B" "$L_QUIT" "$D" "$L_REFRESH" "$INTERVAL"
+  if [ -t 1 ] && [ -n "$LOG_FILE" ]; then
+    printf '  log: %s\n' "$LOG_FILE"
+  fi
+}
+
+run_live() {
+  trap 'printf "\n"; exit 0' INT TERM
+  HIST=()
+  while :; do
+    build_snapshot
+    if [ -n "$CUR_TPS" ]; then
+      HIST+=("$CUR_TPS")
+      while [ "${#HIST[@]}" -gt "$SPARK" ]; do HIST=("${HIST[@]:1}"); done
+    fi
+    local sparkline=""
+    if [ "${#HIST[@]}" -gt 0 ]; then
+      sparkline=$(printf '%s\n' "${HIST[@]}" | spark)
+    fi
+    clear_screen
+    header
+    if [ -n "$sparkline" ] && [ "$STATE" != unreachable ]; then
+      printf '  %s%s%s %s tok/s  %s  (min %s / max %s)\n' "$B" "$L_SPEED" "$D" "${CUR_TPS:---}" \
+        "$sparkline" \
+        "$(printf '%s\n' "${HIST[@]}" | sort -n | head -n1)" \
+        "$(printf '%s\n' "${HIST[@]}" | sort -n | tail -n1)"
+    else
+      printf '  %s%s%s %s tok/s\n' "$B" "$L_SPEED" "$D" "${CUR_TPS:---}"
+    fi
+    panel_body
+    sleep "$INTERVAL"
+  done
+}
+
+case "$MODE" in
+  json) build_snapshot; emit_json; [ "$STATE" = ok ] ;;
+  once) build_snapshot; emit_once ;;
+  live) run_live ;;
+esac
